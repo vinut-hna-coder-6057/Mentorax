@@ -1,6 +1,7 @@
 package com.alumni.alumni_connect;
 
 import com.alumni.alumni_connect.entity.User;
+import com.alumni.alumni_connect.config.KnowledgeCompanionTimingFilter;
 import com.alumni.alumni_connect.repository.UserRepository;
 import com.alumni.alumni_connect.security.JwtUtil;
 import com.alumni.alumni_connect.service.KnowledgeContributionService;
@@ -21,9 +22,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.boot.test.system.CapturedOutput;
-import org.springframework.boot.test.system.OutputCaptureExtension;
-import org.junit.jupiter.api.extension.ExtendWith;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import org.slf4j.LoggerFactory;
 
 import java.util.UUID;
 
@@ -32,7 +34,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.mockito.Mockito.*;
 
 @SpringBootTest
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(addFilters = true)
 @Transactional
 class KnowledgeContributionIntegrationTest {
     @Autowired MockMvc mvc;
@@ -526,8 +528,7 @@ class KnowledgeContributionIntegrationTest {
     }
 
     @Test
-    @ExtendWith(OutputCaptureExtension.class)
-    void conversationsArePrivatePersistedAndDeletable(CapturedOutput output) throws Exception {
+    void conversationsArePrivatePersistedAndDeletable() throws Exception {
         User student = user("STUDENT");
         User other = user("STUDENT");
         String created = mvc.perform(post("/api/knowledge/companion/conversations")
@@ -537,6 +538,7 @@ class KnowledgeContributionIntegrationTest {
         long id = objectMapper.readTree(created).get("id").asLong();
         String configuredProvider = (String) ReflectionTestUtils.getField(answers, "provider");
         ReflectionTestUtils.setField(answers, "provider", "deterministic");
+        ListAppender<ILoggingEvent> timingLogs = attachTimingLogCapture();
         try {
             mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", id)
                             .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
@@ -544,17 +546,21 @@ class KnowledgeContributionIntegrationTest {
                     .andExpect(status().isOk()).andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)))
                     .andExpect(jsonPath("$[1].speaker").value("ASSISTANT"))
                     .andExpect(jsonPath("$[1].evidenceStatus").value("INSUFFICIENT_EVIDENCE"));
+            assertTimingLog(timingLogs, GroundedKnowledgeAnswerService.class, 1);
+            Object[] requestTiming = assertTimingLog(
+                    timingLogs, KnowledgeConversationService.class, 6).getArgumentArray();
+            org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, requestTiming[0]);
+            org.junit.jupiter.api.Assertions.assertEquals("none", requestTiming[1]);
+            Object[] httpTiming = assertTimingLog(timingLogs, KnowledgeCompanionTimingFilter.class, 2)
+                    .getArgumentArray();
+            org.junit.jupiter.api.Assertions.assertEquals(200, httpTiming[0]);
+            org.junit.jupiter.api.Assertions.assertFalse(timingLogs.list.stream()
+                    .anyMatch(event -> event.getFormattedMessage()
+                            .contains("How should I prepare for backend internships?")));
         } finally {
+            detachTimingLogCapture(timingLogs);
             ReflectionTestUtils.setField(answers, "provider", configuredProvider);
         }
-        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
-                .contains("Knowledge Companion retrieval timing duration_ms="));
-        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
-                .contains("Knowledge Companion request timing completed=true"));
-        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
-                .contains("Knowledge Companion HTTP timing status=200"));
-        org.junit.jupiter.api.Assertions.assertFalse(output.getAll()
-                .contains("How should I prepare for backend internships?"));
         mvc.perform(get("/api/knowledge/companion/conversations/{id}/messages", id)
                         .header("Authorization", bearer(other)))
                 .andExpect(status().isNotFound());
@@ -592,8 +598,7 @@ class KnowledgeContributionIntegrationTest {
     }
 
     @Test
-    @ExtendWith(OutputCaptureExtension.class)
-    void freshnessReminderIsClaimedOnceAndRoadmapsHideRevokedSources(CapturedOutput output) throws Exception {
+    void freshnessReminderIsClaimedOnceAndRoadmapsHideRevokedSources() throws Exception {
         User alumni = user("ALUMNI");
         User student = user("STUDENT");
         String contribution = mvc.perform(post("/api/alumni/knowledge").header("Authorization", bearer(alumni))
@@ -629,17 +634,20 @@ class KnowledgeContributionIntegrationTest {
         long conversationId = objectMapper.readTree(conversationJson).get("id").asLong();
         String configuredProvider = (String) ReflectionTestUtils.getField(answers, "provider");
         ReflectionTestUtils.setField(answers, "provider", "deterministic");
+        ListAppender<ILoggingEvent> timingLogs = attachTimingLogCapture();
         try {
             mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", conversationId)
                             .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"content\":\"backend internship Java preparation\"}"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$[1].sources[0].contributionId").value(contributionId));
+            Object[] providerTiming = assertTimingLog(timingLogs, GroundedKnowledgeAnswerService.class, 2)
+                    .getArgumentArray();
+            org.junit.jupiter.api.Assertions.assertEquals("deterministic", providerTiming[0]);
         } finally {
+            detachTimingLogCapture(timingLogs);
             ReflectionTestUtils.setField(answers, "provider", configuredProvider);
         }
-        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
-                .contains("Knowledge Companion provider timing provider=deterministic duration_ms="));
         jdbc.update("UPDATE knowledge_contributions SET reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=?",
                 java.time.LocalDateTime.now().minusDays(1), contributionId);
         org.junit.jupiter.api.Assertions.assertEquals(1, freshness.dispatchDueReminders());
@@ -694,5 +702,44 @@ class KnowledgeContributionIntegrationTest {
         return "{\"category\":\"PROJECT_EXPERIENCE\",\"title\":\"" + title
                 + "\",\"narrative\":\"Built a bounded example project.\",\"entries\":[{\"type\":\"TECHNOLOGY\",\"position\":0,\"value\":\"Java\"}],"
                 + "\"ownerUserId\":999,\"status\":\"PUBLISHED\",\"studentVisibilityConsent\":true,\"aiRetrievalConsent\":true}";
+    }
+
+    private ListAppender<ILoggingEvent> attachTimingLogCapture() {
+        LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.setContext(context);
+        appender.start();
+        context.getLogger(KnowledgeConversationService.class.getName()).addAppender(appender);
+        context.getLogger(GroundedKnowledgeAnswerService.class.getName()).addAppender(appender);
+        context.getLogger("com.alumni.alumni_connect.config.KnowledgeCompanionTimingFilter")
+                .addAppender(appender);
+        return appender;
+    }
+
+    private void detachTimingLogCapture(ListAppender<ILoggingEvent> appender) {
+        LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        context.getLogger(KnowledgeConversationService.class.getName()).detachAppender(appender);
+        context.getLogger(GroundedKnowledgeAnswerService.class.getName()).detachAppender(appender);
+        context.getLogger("com.alumni.alumni_connect.config.KnowledgeCompanionTimingFilter")
+                .detachAppender(appender);
+        appender.stop();
+    }
+
+    private ILoggingEvent assertTimingLog(ListAppender<ILoggingEvent> appender, Class<?> loggerType,
+                                          int argumentCount) {
+        ILoggingEvent event = appender.list.stream()
+                .filter(candidate -> loggerType.getName().equals(candidate.getLoggerName())
+                        && candidate.getArgumentArray() != null
+                        && candidate.getArgumentArray().length == argumentCount)
+                .findFirst().orElseThrow(() -> new AssertionError(
+                        "Missing timing event from " + loggerType.getSimpleName()));
+        Object[] arguments = event.getArgumentArray();
+        org.junit.jupiter.api.Assertions.assertNotNull(arguments);
+        org.junit.jupiter.api.Assertions.assertEquals(argumentCount, arguments.length);
+        for (Object argument : arguments) {
+            if (argument instanceof Number number)
+                org.junit.jupiter.api.Assertions.assertTrue(number.longValue() >= 0);
+        }
+        return event;
     }
 }

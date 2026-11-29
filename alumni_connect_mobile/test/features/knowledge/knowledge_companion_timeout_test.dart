@@ -36,8 +36,11 @@ void main() {
           },
         ),
       );
-      final adapter = DioAdapter(dio: dio);
-      dio.httpClientAdapter = adapter;
+      // Route and method matching avoids requiring mocked request headers/body.
+      final adapter = DioAdapter(
+        dio: dio,
+        matcher: const UrlRequestMatcher(matchMethod: true),
+      );
       const messagePath = '/api/knowledge/companion/conversations/31/messages';
       adapter.onPost(messagePath, (server) => server.reply(200, []));
       adapter.onGet(
@@ -48,9 +51,14 @@ void main() {
       final repository = AppRepository(
         ApiClient(SecureStorageService(const FlutterSecureStorage()), dio: dio),
       );
-      await repository.askKnowledgeQuestion(31, 'How can I prepare?');
-      await repository.knowledgeConversations();
+      final messages = await repository.askKnowledgeQuestion(
+        31,
+        'How can I prepare?',
+      );
+      final conversations = await repository.knowledgeConversations();
 
+      expect(messages, isEmpty);
+      expect(conversations, isEmpty);
       expect(requests, hasLength(2));
       expect(requests[0].path, messagePath);
       expect(requests[0].connectTimeout, const Duration(seconds: 90));
