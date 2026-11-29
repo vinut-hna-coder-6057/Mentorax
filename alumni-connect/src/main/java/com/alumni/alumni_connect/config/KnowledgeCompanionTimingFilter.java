@@ -22,6 +22,11 @@ public class KnowledgeCompanionTimingFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         if (!"POST".equalsIgnoreCase(request.getMethod())) return true;
         String path = request.getServletPath();
+        // MockMvc may leave servletPath blank; fall back to the request URI.
+        if (path == null || path.isBlank()) path = request.getRequestURI();
+        String contextPath = request.getContextPath();
+        if (path != null && contextPath != null && !contextPath.isBlank() && path.startsWith(contextPath))
+            path = path.substring(contextPath.length());
         if (path == null || !path.startsWith(PATH_PREFIX) || !path.endsWith(PATH_SUFFIX)) return true;
         String conversationSegment = path.substring(PATH_PREFIX.length(), path.length() - PATH_SUFFIX.length());
         return conversationSegment.isBlank() || conversationSegment.contains("/");
