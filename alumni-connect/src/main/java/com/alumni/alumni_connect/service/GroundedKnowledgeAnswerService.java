@@ -80,7 +80,14 @@ public class GroundedKnowledgeAnswerService {
         if (!allowSharedCache || decision == null || !decision.eligible() || !cacheEnabled || cache == null) {
             metric("requests", "bypass", 1);
         }
-        KnowledgeRetrievalResponse found = retrieval.retrieve(question, null, 0, 5);
+        long retrievalStarted = System.nanoTime();
+        KnowledgeRetrievalResponse found;
+        try {
+            found = retrieval.retrieve(question, null, 0, 5);
+        } finally {
+            log.info("Knowledge Companion retrieval timing duration_ms={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrievalStarted));
+        }
         List<KnowledgeRetrievalResponse.Source> sources = found.sources().stream()
                 .filter(source -> source.relevance() >= minimumEvidenceRelevance).toList();
         if (sources.isEmpty()) {
@@ -264,7 +271,7 @@ public class GroundedKnowledgeAnswerService {
             } else {
                 try {
                     metric("ai_generations", configured.id(), 1);
-                    answer = configured.generate(question, sources, conflict);
+                    answer = generateWithTiming(configured, question, sources, conflict);
                 } catch (GroundedInsufficientEvidenceException insufficient) {
                     return insufficient(question, configured.id().toUpperCase(java.util.Locale.ROOT)
                             + "_INSUFFICIENT_EVIDENCE");
@@ -440,7 +447,7 @@ public class GroundedKnowledgeAnswerService {
         GroundedAnswerProvider selected = configuredProvider();
         if (selected != null && selected.supportsGeneralGuidance()) {
             try {
-                String answer = selected.generateGeneralGuidance(question);
+                String answer = generateGeneralGuidanceWithTiming(selected, question);
                 if (answer != null && !answer.isBlank()) {
                     return new KnowledgeAnswerResponse(
                             "General AI guidance (not based on alumni reports):\n\n" + answer,
@@ -454,5 +461,26 @@ public class GroundedKnowledgeAnswerService {
             }
         }
         return insufficient(question, mode());
+    }
+
+    private String generateWithTiming(GroundedAnswerProvider selected, String question,
+                                      List<KnowledgeRetrievalResponse.Source> sources, boolean conflict) {
+        long started = System.nanoTime();
+        try {
+            return selected.generate(question, sources, conflict);
+        } finally {
+            log.info("Knowledge Companion provider timing provider={} duration_ms={}", selected.id(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        }
+    }
+
+    private String generateGeneralGuidanceWithTiming(GroundedAnswerProvider selected, String question) {
+        long started = System.nanoTime();
+        try {
+            return selected.generateGeneralGuidance(question);
+        } finally {
+            log.info("Knowledge Companion provider timing provider={} duration_ms={}", selected.id(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        }
     }
 }

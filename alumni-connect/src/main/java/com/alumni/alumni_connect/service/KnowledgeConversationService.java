@@ -9,13 +9,17 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class KnowledgeConversationService {
+    private static final Logger log = LoggerFactory.getLogger(KnowledgeConversationService.class);
     private final JdbcTemplate jdbc;
     private final CurrentUserService currentUser;
     private final GroundedKnowledgeAnswerService answers;
@@ -110,43 +114,78 @@ public class KnowledgeConversationService {
 
     @Transactional
     public List<CompanionMessageResponse> ask(long conversationId, ConversationQuestionRequest request) {
-        User student = requireStudent();
-        requireConversation(conversationId, student.getId());
-        String question = request.content().trim();
-        LocalDateTime now = LocalDateTime.now();
-        List<KnowledgeConversationContextResolver.Turn> recentTurns = jdbc.query("""
-                SELECT speaker,content FROM knowledge_companion_messages
-                WHERE conversation_id=? ORDER BY id DESC LIMIT 6
-                """, (rs, n) -> new KnowledgeConversationContextResolver.Turn(
-                rs.getString("speaker"), rs.getString("content")), conversationId);
-        insertId("INSERT INTO knowledge_companion_messages (conversation_id,speaker,content,created_at) VALUES (?, 'USER', ?, ?)",
-                conversationId, question, now);
-        String contextualQuery = contextResolver.resolve(question, recentTurns);
-        KnowledgeAnswerResponse answer = answers.answer(contextualQuery, false);
-        if ("INSUFFICIENT_EVIDENCE".equals(answer.evidenceStatus())
-                || "CONFLICTING_REPORTS".equals(answer.evidenceStatus())) unanswered.record(student.getId(), question);
-        String answerContent = answer.followUpReason() == null ? answer.answer()
-                : answer.answer() + "\n\nHuman follow-up may help: " + answer.followUpReason();
-        long answerId = insertId("INSERT INTO knowledge_companion_messages (conversation_id,speaker,content,evidence_status,answer_mode,created_at) VALUES (?, 'ASSISTANT', ?, ?, ?, ?)",
-                conversationId, answerContent, answer.evidenceStatus(), answer.answerMode(), now.plusNanos(1));
-        for (var source : answer.sources()) jdbc.update("""
-                INSERT INTO knowledge_companion_message_sources (message_id,contribution_id,version_number,relevance_score)
-                VALUES (?,?,?,?)
-                """, answerId, source.contributionId(), source.version(), source.relevance());
-        jdbc.update("UPDATE knowledge_companion_conversations SET updated_at=? WHERE id=? AND student_user_id=?",
-                now, conversationId, student.getId());
-        List<CompanionMessageResponse> result = new ArrayList<>(messages(conversationId, 0, 50));
-        if (!result.isEmpty()) {
-            int last = result.size() - 1;
-            var current = result.get(last);
-            List<CompanionMessageResponse.Mentor> mentors = answer.mentors().stream()
-                    .map(m -> new CompanionMessageResponse.Mentor(m.id(), m.displayName(), m.jobTitle(), m.company(),
-                            m.relevance(), m.uncertainty())).toList();
-            result.set(last, new CompanionMessageResponse(current.id(), current.speaker(), current.content(),
-                    current.evidenceStatus(), current.answerMode(), current.createdAt(), current.sources(),
-                    answer.followUpReason(), mentors));
+        long requestStarted = System.nanoTime();
+        long preparationNanos = -1;
+        long answerPipelineNanos = -1;
+        long persistenceResponseNanos = -1;
+        long phaseStarted = requestStarted;
+        String phase = "preparation";
+        boolean completed = false;
+        try {
+            User student = requireStudent();
+            requireConversation(conversationId, student.getId());
+            String question = request.content().trim();
+            LocalDateTime now = LocalDateTime.now();
+            List<KnowledgeConversationContextResolver.Turn> recentTurns = jdbc.query("""
+                    SELECT speaker,content FROM knowledge_companion_messages
+                    WHERE conversation_id=? ORDER BY id DESC LIMIT 6
+                    """, (rs, n) -> new KnowledgeConversationContextResolver.Turn(
+                    rs.getString("speaker"), rs.getString("content")), conversationId);
+            insertId("INSERT INTO knowledge_companion_messages (conversation_id,speaker,content,created_at) VALUES (?, 'USER', ?, ?)",
+                    conversationId, question, now);
+            String contextualQuery = contextResolver.resolve(question, recentTurns);
+            preparationNanos = System.nanoTime() - phaseStarted;
+            phase = "answer_pipeline";
+            phaseStarted = System.nanoTime();
+            KnowledgeAnswerResponse answer = answers.answer(contextualQuery, false);
+            answerPipelineNanos = System.nanoTime() - phaseStarted;
+            phase = "persistence_response";
+            phaseStarted = System.nanoTime();
+            if ("INSUFFICIENT_EVIDENCE".equals(answer.evidenceStatus())
+                    || "CONFLICTING_REPORTS".equals(answer.evidenceStatus())) unanswered.record(student.getId(), question);
+            String answerContent = answer.followUpReason() == null ? answer.answer()
+                    : answer.answer() + "\n\nHuman follow-up may help: " + answer.followUpReason();
+            long answerId = insertId("INSERT INTO knowledge_companion_messages (conversation_id,speaker,content,evidence_status,answer_mode,created_at) VALUES (?, 'ASSISTANT', ?, ?, ?, ?)",
+                    conversationId, answerContent, answer.evidenceStatus(), answer.answerMode(), now.plusNanos(1));
+            for (var source : answer.sources()) jdbc.update("""
+                    INSERT INTO knowledge_companion_message_sources (message_id,contribution_id,version_number,relevance_score)
+                    VALUES (?,?,?,?)
+                    """, answerId, source.contributionId(), source.version(), source.relevance());
+            jdbc.update("UPDATE knowledge_companion_conversations SET updated_at=? WHERE id=? AND student_user_id=?",
+                    now, conversationId, student.getId());
+            List<CompanionMessageResponse> result = new ArrayList<>(messages(conversationId, 0, 50));
+            if (!result.isEmpty()) {
+                int last = result.size() - 1;
+                var current = result.get(last);
+                List<CompanionMessageResponse.Mentor> mentors = answer.mentors().stream()
+                        .map(m -> new CompanionMessageResponse.Mentor(m.id(), m.displayName(), m.jobTitle(), m.company(),
+                                m.relevance(), m.uncertainty())).toList();
+                result.set(last, new CompanionMessageResponse(current.id(), current.speaker(), current.content(),
+                        current.evidenceStatus(), current.answerMode(), current.createdAt(), current.sources(),
+                        answer.followUpReason(), mentors));
+            }
+            persistenceResponseNanos = System.nanoTime() - phaseStarted;
+            completed = true;
+            return result;
+        } finally {
+            long unfinishedPhaseNanos = System.nanoTime() - phaseStarted;
+            if ("preparation".equals(phase)) preparationNanos = unfinishedPhaseNanos;
+            else if ("answer_pipeline".equals(phase)) answerPipelineNanos = unfinishedPhaseNanos;
+            else if (!completed) persistenceResponseNanos = unfinishedPhaseNanos;
+            log.info("Knowledge Companion request timing completed={} failed_phase={} preparation_ms={} "
+                            + "answer_pipeline_ms={} persistence_response_ms={} total_ms={}",
+                    completed, completed ? "none" : phase,
+                    millisOrUnavailable(preparationNanos), millisOrUnavailable(answerPipelineNanos),
+                    millisOrUnavailable(persistenceResponseNanos), millis(System.nanoTime() - requestStarted));
         }
-        return result;
+    }
+
+    private static long millis(long nanos) {
+        return TimeUnit.NANOSECONDS.toMillis(Math.max(0, nanos));
+    }
+
+    private static long millisOrUnavailable(long nanos) {
+        return nanos < 0 ? -1 : millis(nanos);
     }
 
     private User requireStudent() {

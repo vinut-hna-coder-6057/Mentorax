@@ -45,9 +45,21 @@ class ApiClient {
     String path, {
     dynamic data,
     Map<String, dynamic>? query,
+    Duration? connectTimeout,
+    Duration? receiveTimeout,
     required T Function(dynamic) decode,
   }) => _run(
-    () => _dio.post(path, data: data, queryParameters: query),
+    () => _dio.post(
+      path,
+      data: data,
+      queryParameters: query,
+      options: connectTimeout == null && receiveTimeout == null
+          ? null
+          : Options(
+              connectTimeout: connectTimeout,
+              receiveTimeout: receiveTimeout,
+            ),
+    ),
     decode,
     path,
   );

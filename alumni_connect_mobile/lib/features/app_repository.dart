@@ -65,6 +65,8 @@ class AppRepository {
   ) => api.post(
     '/api/knowledge/companion/conversations/$conversationId/messages',
     data: {'content': content},
+    connectTimeout: const Duration(seconds: 90),
+    receiveTimeout: const Duration(seconds: 120),
     decode: (d) =>
         (d as List).map((e) => Map<String, dynamic>.from(e as Map)).toList(),
   );

@@ -21,6 +21,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.util.UUID;
 
@@ -523,7 +526,8 @@ class KnowledgeContributionIntegrationTest {
     }
 
     @Test
-    void conversationsArePrivatePersistedAndDeletable() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void conversationsArePrivatePersistedAndDeletable(CapturedOutput output) throws Exception {
         User student = user("STUDENT");
         User other = user("STUDENT");
         String created = mvc.perform(post("/api/knowledge/companion/conversations")
@@ -531,12 +535,26 @@ class KnowledgeContributionIntegrationTest {
                         .content("{\"title\":\"Backend preparation\"}"))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
         long id = objectMapper.readTree(created).get("id").asLong();
-        mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", id)
-                        .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"content\":\"How should I prepare for backend internships?\"}"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)))
-                .andExpect(jsonPath("$[1].speaker").value("ASSISTANT"))
-                .andExpect(jsonPath("$[1].evidenceStatus").value("INSUFFICIENT_EVIDENCE"));
+        String configuredProvider = (String) ReflectionTestUtils.getField(answers, "provider");
+        ReflectionTestUtils.setField(answers, "provider", "deterministic");
+        try {
+            mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", id)
+                            .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"content\":\"How should I prepare for backend internships?\"}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$", org.hamcrest.Matchers.hasSize(2)))
+                    .andExpect(jsonPath("$[1].speaker").value("ASSISTANT"))
+                    .andExpect(jsonPath("$[1].evidenceStatus").value("INSUFFICIENT_EVIDENCE"));
+        } finally {
+            ReflectionTestUtils.setField(answers, "provider", configuredProvider);
+        }
+        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
+                .contains("Knowledge Companion retrieval timing duration_ms="));
+        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
+                .contains("Knowledge Companion request timing completed=true"));
+        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
+                .contains("Knowledge Companion HTTP timing status=200"));
+        org.junit.jupiter.api.Assertions.assertFalse(output.getAll()
+                .contains("How should I prepare for backend internships?"));
         mvc.perform(get("/api/knowledge/companion/conversations/{id}/messages", id)
                         .header("Authorization", bearer(other)))
                 .andExpect(status().isNotFound());
@@ -574,7 +592,8 @@ class KnowledgeContributionIntegrationTest {
     }
 
     @Test
-    void freshnessReminderIsClaimedOnceAndRoadmapsHideRevokedSources() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void freshnessReminderIsClaimedOnceAndRoadmapsHideRevokedSources(CapturedOutput output) throws Exception {
         User alumni = user("ALUMNI");
         User student = user("STUDENT");
         String contribution = mvc.perform(post("/api/alumni/knowledge").header("Authorization", bearer(alumni))
@@ -608,10 +627,19 @@ class KnowledgeContributionIntegrationTest {
                         .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
         long conversationId = objectMapper.readTree(conversationJson).get("id").asLong();
-        mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", conversationId)
-                        .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"content\":\"backend internship Java preparation\"}"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$[1].sources[0].contributionId").value(contributionId));
+        String configuredProvider = (String) ReflectionTestUtils.getField(answers, "provider");
+        ReflectionTestUtils.setField(answers, "provider", "deterministic");
+        try {
+            mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", conversationId)
+                            .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"content\":\"backend internship Java preparation\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[1].sources[0].contributionId").value(contributionId));
+        } finally {
+            ReflectionTestUtils.setField(answers, "provider", configuredProvider);
+        }
+        org.junit.jupiter.api.Assertions.assertTrue(output.getAll()
+                .contains("Knowledge Companion provider timing provider=deterministic duration_ms="));
         jdbc.update("UPDATE knowledge_contributions SET reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=?",
                 java.time.LocalDateTime.now().minusDays(1), contributionId);
         org.junit.jupiter.api.Assertions.assertEquals(1, freshness.dispatchDueReminders());
