@@ -7,6 +7,7 @@ import org.springframework.boot.autoconfigure.flyway.FlywayMigrationStrategy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -28,6 +29,7 @@ public class FlywayMigrationConfiguration {
     private static final String LEGACY = "classpath:db/migration,classpath:db/shared";
     private static final String FRESH = "classpath:db/fresh,classpath:db/shared";
     private static final String NORMALIZED = "classpath:db/normalized,classpath:db/shared";
+    private static final String LOCAL_TEST = "classpath:db/local-test";
 
     @Bean
     FlywayConfigurationCustomizer migrationLocations(DataSource dataSource, Environment environment) {
@@ -37,7 +39,8 @@ public class FlywayMigrationConfiguration {
                 DatabaseMetaData metadata = connection.getMetaData();
                 String catalog = connection.getCatalog();
                 if (tableExists(metadata, catalog, "flyway_schema_history")) {
-                    String historyLocations = locationsFor(historyState(connection));
+                    String historyLocations = locationsFor(
+                            historyState(connection), environment.acceptsProfiles(Profiles.of("local-test")));
                     configuration.locations(validateHistoryLocations(requestedLocations, historyLocations).split(","));
                     return;
                 }
@@ -49,17 +52,20 @@ public class FlywayMigrationConfiguration {
                     if (hasApplicationTables(metadata, catalog)) {
                         throw new IllegalStateException("The configured schema is non-empty but has no users table and no Flyway history; refusing to migrate it automatically.");
                     }
-                    configuration.locations(FRESH.split(","));
+                    configuration.locations(locationsFor(MigrationChain.FRESH,
+                            environment.acceptsProfiles(Profiles.of("local-test"))).split(","));
                     return;
                 }
 
                 if (columnExists(metadata, catalog, "users", "password")) {
-                    configuration.locations(LEGACY.split(","))
+                    configuration.locations(locationsFor(MigrationChain.LEGACY,
+                            environment.acceptsProfiles(Profiles.of("local-test"))).split(","))
                             .baselineOnMigrate(true)
                             .baselineVersion(MigrationVersion.fromVersion("1"))
                             .baselineDescription("Pre-Flyway legacy baseline");
                 } else if (isNormalizedSchema(metadata, catalog)) {
-                    configuration.locations(NORMALIZED.split(","))
+                    configuration.locations(locationsFor(MigrationChain.NORMALIZED,
+                            environment.acceptsProfiles(Profiles.of("local-test"))).split(","))
                             .baselineOnMigrate(true)
                             .baselineVersion(MigrationVersion.fromVersion("1"))
                             .baselineDescription("Existing normalized V1 baseline");
@@ -174,11 +180,16 @@ public class FlywayMigrationConfiguration {
     }
 
     static String locationsFor(MigrationChain chain) {
-        return switch (chain) {
+        return locationsFor(chain, false);
+    }
+
+    static String locationsFor(MigrationChain chain, boolean localTestProfile) {
+        String standardLocations = switch (chain) {
             case LEGACY -> LEGACY;
             case NORMALIZED -> NORMALIZED;
             case FRESH -> FRESH;
         };
+        return localTestProfile ? standardLocations + "," + LOCAL_TEST : standardLocations;
     }
 
     static String validateHistoryLocations(String requestedLocations, String expectedLocations) {

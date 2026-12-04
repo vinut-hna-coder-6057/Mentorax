@@ -45,6 +45,15 @@ class FlywayMigrationConfigurationTest {
     }
 
     @Test
+    void reconciliationMigrationLocationIsAddedOnlyForLocalTestProfile() {
+        var chain = FlywayMigrationConfiguration.MigrationChain.FRESH;
+        assertEquals("classpath:db/fresh,classpath:db/shared",
+                FlywayMigrationConfiguration.locationsFor(chain, false));
+        assertEquals("classpath:db/fresh,classpath:db/shared,classpath:db/local-test",
+                FlywayMigrationConfiguration.locationsFor(chain, true));
+    }
+
+    @Test
     void legacyHistorySelectsLegacyChain() {
         var history = List.of(
                 entry("1", "create alumni connect schema", "SQL", true),

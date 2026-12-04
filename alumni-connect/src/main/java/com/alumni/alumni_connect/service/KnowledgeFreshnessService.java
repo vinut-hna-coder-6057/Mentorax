@@ -18,11 +18,21 @@ public class KnowledgeFreshnessService {
     private final JdbcTemplate jdbc;
     private final CurrentUserService currentUser;
     private final NotificationService notifications;
+    private KnowledgeReconciliationRevisionService reconciliationRevision;
 
     public KnowledgeFreshnessService(JdbcTemplate jdbc, CurrentUserService currentUser, NotificationService notifications) {
         this.jdbc = jdbc;
         this.currentUser = currentUser;
         this.notifications = notifications;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setReconciliationRevision(KnowledgeReconciliationRevisionService revision) {
+        this.reconciliationRevision = revision;
+    }
+
+    private void advanceReconciliationRevision() {
+        if (reconciliationRevision != null) reconciliationRevision.advanceForRelevantMutation();
     }
 
     @Transactional(readOnly = true)
@@ -47,6 +57,7 @@ public class KnowledgeFreshnessService {
                 ? confirmed.plusDays(request.intervalDays()) : null;
         jdbc.update("UPDATE knowledge_contributions SET freshness_interval_days=?,freshness_reminders_enabled=?,reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=? AND owner_user_id=?",
                 request.intervalDays(), request.remindersEnabled(), due, id, owner.getId());
+        advanceReconciliationRevision();
         return get(id);
     }
 
@@ -67,6 +78,7 @@ public class KnowledgeFreshnessService {
         Integer version = jdbc.queryForObject("SELECT published_version FROM knowledge_contributions WHERE id=?", Integer.class, id);
         jdbc.update("INSERT INTO knowledge_contribution_audit (contribution_id,version_number,actor_user_id,event_type,student_visibility_consent,ai_retrieval_consent) VALUES (?,?,?,'FRESHNESS_CONFIRMED',TRUE,TRUE)",
                 id, version, owner.getId());
+        advanceReconciliationRevision();
         return get(id);
     }
 
@@ -88,6 +100,7 @@ public class KnowledgeFreshnessService {
             int claimed = jdbc.update("UPDATE knowledge_contributions SET last_reminder_sent_at=? WHERE id=? AND freshness_reminders_enabled=TRUE AND reminder_due_at<=? AND (last_reminder_sent_at IS NULL OR last_reminder_sent_at<reminder_due_at)",
                     now, item.id(), now);
             if (claimed == 1) {
+                advanceReconciliationRevision();
                 notifications.sendNotification(item.email(), "Please review whether your alumni knowledge contribution ‘"
                         + item.title() + "’ is still current. You may confirm, update, change its consent, or withdraw it.",
                         "KNOWLEDGE_FRESHNESS", "/alumni/knowledge");

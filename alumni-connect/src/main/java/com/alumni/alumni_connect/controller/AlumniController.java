@@ -32,6 +32,7 @@ public class AlumniController {
     private final PasswordEncoder passwordEncoder;
     private final AlumniProfileRepository alumniProfileRepository;
     private final CurrentUserService currentUserService;
+    private com.alumni.alumni_connect.service.KnowledgeReconciliationRevisionService reconciliationRevision;
 
     public AlumniController(
             UserRepository repository,
@@ -43,6 +44,16 @@ public class AlumniController {
         this.passwordEncoder = passwordEncoder;
         this.alumniProfileRepository = alumniProfileRepository;
         this.currentUserService = currentUserService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setReconciliationRevision(
+            com.alumni.alumni_connect.service.KnowledgeReconciliationRevisionService revision) {
+        this.reconciliationRevision = revision;
+    }
+
+    private void advanceReconciliationRevision() {
+        if (reconciliationRevision != null) reconciliationRevision.advanceForRelevantMutation();
     }
 
     // =====================================================
@@ -84,6 +95,7 @@ public class AlumniController {
         profile.copyLegacyFields(saved);
         profile.setApprovalStatus(saved.getStatus());
         alumniProfileRepository.save(profile);
+        advanceReconciliationRevision();
 
         return UserProfileResponse.from(saved);
     }
@@ -145,10 +157,9 @@ public class AlumniController {
 
         alumni.setStatus("REJECTED");
         syncAlumniProfile(alumni);
-
-        return UserProfileResponse.from(
-                repository.save(alumni)
-        );
+        User saved = repository.save(alumni);
+        advanceReconciliationRevision();
+        return UserProfileResponse.from(saved);
     }
 
     // =====================================================
@@ -177,6 +188,7 @@ public class AlumniController {
         try {
             repository.delete(alumni);
             repository.flush();
+            advanceReconciliationRevision();
         } catch (DataIntegrityViolationException exception) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
@@ -208,10 +220,9 @@ public class AlumniController {
 
         alumni.setStatus("APPROVED");
         syncAlumniProfile(alumni);
-
-        return UserProfileResponse.from(
-                repository.save(alumni)
-        );
+        User saved = repository.save(alumni);
+        advanceReconciliationRevision();
+        return UserProfileResponse.from(saved);
     }
 
     private void syncAlumniProfile(User alumni) {

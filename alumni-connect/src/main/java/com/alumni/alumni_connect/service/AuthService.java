@@ -33,6 +33,7 @@ public class AuthService {
     private final JwtUtil jwtUtil;
     private final AlumniProfileRepository alumniProfileRepository;
     private final SignupTransactionService signupTransactionService;
+    private KnowledgeReconciliationRevisionService reconciliationRevision;
     @Value("${app.auth.email-verification-required:true}")
     private boolean emailVerificationRequired = true;
     public AuthService(
@@ -47,6 +48,15 @@ public class AuthService {
     this.jwtUtil = jwtUtil;
     this.alumniProfileRepository = alumniProfileRepository;
     this.signupTransactionService = signupTransactionService;
+}
+
+@org.springframework.beans.factory.annotation.Autowired
+void setReconciliationRevision(KnowledgeReconciliationRevisionService revision) {
+    this.reconciliationRevision = revision;
+}
+
+private void advanceReconciliationRevision() {
+    if (reconciliationRevision != null) reconciliationRevision.advanceForRelevantMutation();
 }
     // =====================================
     // SIGNUP
@@ -178,6 +188,7 @@ public String signup(User user) {
                 && !existing.isEmailVerified()) {
             existing.setStatus("APPROVED");
             repository.save(existing);
+            advanceReconciliationRevision();
         }
 
         // Alumni waiting for administrator approval.
@@ -218,6 +229,7 @@ public User approveUser(Long id) {
 
     user.setStatus("APPROVED");
     User saved = repository.save(user);
+    advanceReconciliationRevision();
     if ("ALUMNI".equalsIgnoreCase(saved.getRole())) {
         AlumniProfile profile = alumniProfileRepository.findById(saved.getId())
                 .orElseGet(() -> {

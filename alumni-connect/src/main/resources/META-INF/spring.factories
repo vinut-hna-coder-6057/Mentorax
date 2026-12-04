@@ -1,1 +1,1 @@
-org.springframework.boot.env.EnvironmentPostProcessor=com.alumni.alumni_connect.config.MySqlTlsUrlPostProcessor
+org.springframework.boot.env.EnvironmentPostProcessor=com.alumni.alumni_connect.config.MySqlTlsUrlPostProcessor,com.alumni.alumni_connect.config.LocalTestDatabaseGuard

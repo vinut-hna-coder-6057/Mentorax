@@ -19,6 +19,7 @@ public class EmailVerificationService {
     private final UserRepository userRepository;
     private final OtpService otpService;
     private final EmailOutboxService emailOutboxService;
+    private KnowledgeReconciliationRevisionService reconciliationRevision;
 
     public EmailVerificationService(
             UserRepository userRepository,
@@ -27,6 +28,11 @@ public class EmailVerificationService {
         this.userRepository = userRepository;
         this.otpService = otpService;
         this.emailOutboxService = emailOutboxService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setReconciliationRevision(KnowledgeReconciliationRevisionService revision) {
+        this.reconciliationRevision = revision;
     }
 
     @Transactional(noRollbackFor = ResponseStatusException.class)
@@ -46,6 +52,7 @@ public class EmailVerificationService {
             user.setStatus("APPROVED");
         }
         userRepository.save(user);
+        if (reconciliationRevision != null) reconciliationRevision.advanceForRelevantMutation();
         otpService.invalidateOtp(email, PURPOSE);
         emailOutboxService.discardOtp(email, PURPOSE);
 

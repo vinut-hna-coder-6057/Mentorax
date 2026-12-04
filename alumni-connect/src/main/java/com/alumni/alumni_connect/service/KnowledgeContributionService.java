@@ -13,12 +13,20 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.*;
 import java.util.stream.Collectors;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 @Service
 public class KnowledgeContributionService {
@@ -27,6 +35,8 @@ public class KnowledgeContributionService {
     private final CurrentUserService currentUser;
     private final UserRepository users;
     private final KnowledgeAnswerCacheStore answerCache;
+    private final byte[] reconciliationCursorKey = new byte[32];
+    private KnowledgeReconciliationRevisionService reconciliationRevision;
 
     public KnowledgeContributionService(JdbcTemplate jdbc, CurrentUserService currentUser, UserRepository users) {
         this(jdbc, currentUser, users, null);
@@ -39,6 +49,16 @@ public class KnowledgeContributionService {
         this.currentUser = currentUser;
         this.users = users;
         this.answerCache = answerCache;
+        new SecureRandom().nextBytes(reconciliationCursorKey);
+    }
+
+    @Autowired
+    void setReconciliationRevision(KnowledgeReconciliationRevisionService revision) {
+        this.reconciliationRevision = revision;
+    }
+
+    private void advanceReconciliationRevision() {
+        if (reconciliationRevision != null) reconciliationRevision.advanceForRelevantMutation();
     }
 
     @Transactional
@@ -49,6 +69,7 @@ public class KnowledgeContributionService {
         long versionId = insertVersion(id, 1, owner.getId(), request, false, false);
         saveEntries(versionId, request.entries());
         audit(id, 1, owner.getId(), "CREATED", null, null);
+        advanceReconciliationRevision();
         return ownResponse(id, owner.getId());
     }
 
@@ -88,6 +109,168 @@ public class KnowledgeContributionService {
         return withEntries(rows);
     }
 
+    /**
+     * Admin-only local reconciliation read. Local-test mutation services advance the
+     * revision row inside their write transactions before this snapshot is read.
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public KnowledgeReconciliationPage listForReconciliation(List<Long> requestedOwnerIds,
+                                                              int size, String cursorToken) {
+        List<Long> ownerIds = validateReconciliationOwnerIds(requestedOwnerIds);
+        if (size < 1 || size > 50) throw invalidReconciliationRequest();
+        String ownerScope = reconciliationOwnerScope(ownerIds);
+        ReconciliationCursor cursor = cursorToken == null ? null
+                : decodeReconciliationCursor(cursorToken, ownerScope);
+        if (cursor != null && !ownerIds.contains(cursor.ownerId())) {
+            throw invalidReconciliationRequest();
+        }
+
+        long revision = Objects.requireNonNull(jdbc.queryForObject(
+                "SELECT revision FROM knowledge_reconciliation_revision WHERE id=1", Long.class));
+        if (cursor != null && cursor.revision() != revision) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Reconciliation snapshot changed");
+        }
+
+        String ownerMarks = String.join(",", Collections.nCopies(ownerIds.size(), "?"));
+        List<Long> eligibleIds = jdbc.query(
+                "SELECT id FROM users WHERE id IN (" + ownerMarks
+                        + ") AND role='ALUMNI' AND status='APPROVED' ORDER BY id",
+                (rs, row) -> rs.getLong(1), ownerIds.toArray());
+        if (eligibleIds.size() != ownerIds.size()
+                || !new HashSet<>(eligibleIds).equals(new HashSet<>(ownerIds))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Every requested owner must be an approved alumni account");
+        }
+
+        long total = Objects.requireNonNull(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM knowledge_contributions WHERE owner_user_id IN ("
+                        + ownerMarks + ")", Long.class, ownerIds.toArray()));
+        String keyset = cursor == null ? "" :
+                " AND (c.owner_user_id > ? OR (c.owner_user_id = ? AND c.id > ?))";
+        String sql = """
+                SELECT c.owner_user_id, c.id, c.status, c.current_version, c.published_version,
+                       c.created_at, c.updated_at, c.published_at, v.id AS version_id,
+                       v.category, v.title, v.narrative, v.company_name, v.job_role,
+                       v.experience_year, v.student_visibility_consent, v.ai_retrieval_consent
+                FROM knowledge_contributions c JOIN knowledge_contribution_versions v
+                  ON v.contribution_id=c.id AND v.version_number=c.current_version
+                WHERE c.owner_user_id IN (""" + ownerMarks + ")" + keyset
+                + " ORDER BY c.owner_user_id ASC, c.id ASC LIMIT ?";
+        List<Object> args = new ArrayList<>(ownerIds);
+        if (cursor != null) {
+            args.add(cursor.ownerId());
+            args.add(cursor.ownerId());
+            args.add(cursor.contributionId());
+        }
+        args.add(size + 1);
+        List<ReconciliationBase> rows = jdbc.query(sql, (rs, n) -> {
+            int year = rs.getInt("experience_year");
+            Integer experienceYear = rs.wasNull() ? null : year;
+            int published = rs.getInt("published_version");
+            Integer publishedVersion = rs.wasNull() ? null : published;
+            Base base = new Base(rs.getLong("id"), rs.getString("status"),
+                    rs.getInt("current_version"), publishedVersion, rs.getLong("version_id"),
+                    rs.getString("category"), rs.getString("title"), rs.getString("narrative"),
+                    rs.getString("company_name"), rs.getString("job_role"), experienceYear,
+                    rs.getBoolean("student_visibility_consent"), rs.getBoolean("ai_retrieval_consent"),
+                    rs.getTimestamp("created_at").toLocalDateTime(),
+                    rs.getTimestamp("updated_at").toLocalDateTime(),
+                    rs.getTimestamp("published_at") == null ? null
+                            : rs.getTimestamp("published_at").toLocalDateTime());
+            return new ReconciliationBase(rs.getLong("owner_user_id"), base);
+        }, args.toArray());
+        boolean hasNext = rows.size() > size;
+        if (hasNext) rows.remove(rows.size() - 1);
+        List<KnowledgeContributionResponse> responses = withEntries(
+                rows.stream().map(ReconciliationBase::base).toList());
+        List<KnowledgeReconciliationContribution> contributions = new ArrayList<>(rows.size());
+        for (int index = 0; index < rows.size(); index++) {
+            KnowledgeContributionResponse response = responses.get(index);
+            KnowledgeReconciliationPayload payload = new KnowledgeReconciliationPayload(
+                    response.id(), response.version(), response.publishedVersion(), response.category(),
+                    response.title(), response.narrative(), response.companyName(), response.jobRole(),
+                    response.experienceYear(), response.status(), response.studentVisibilityConsent(),
+                    response.aiRetrievalConsent(), response.publishedAt(), response.entries());
+            contributions.add(new KnowledgeReconciliationContribution(
+                    rows.get(index).ownerId(), payload));
+        }
+        String nextCursor = hasNext && !rows.isEmpty()
+                ? encodeReconciliationCursor(rows.getLast().ownerId(),
+                        rows.getLast().base().id(), revision, ownerScope)
+                : null;
+        return new KnowledgeReconciliationPage(size, total, nextCursor, hasNext,
+                revision, List.copyOf(contributions));
+    }
+
+    private static List<Long> validateReconciliationOwnerIds(List<Long> requested) {
+        if (requested == null || requested.isEmpty() || requested.size() > 50
+                || requested.stream().anyMatch(id -> id == null || id < 1)
+                || new HashSet<>(requested).size() != requested.size()) {
+            throw invalidReconciliationRequest();
+        }
+        return requested.stream().sorted().toList();
+    }
+
+    private static ResponseStatusException invalidReconciliationRequest() {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                "Invalid reconciliation owner set or page size");
+    }
+
+    private static String reconciliationOwnerScope(List<Long> ownerIds) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(ownerIds.toString().getBytes(StandardCharsets.US_ASCII));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is unavailable");
+        }
+    }
+
+    private String encodeReconciliationCursor(long ownerId, long contributionId,
+                                              long revision, String ownerScope) {
+        String payload = ownerId + ":" + contributionId + ":" + revision + ":" + ownerScope;
+        byte[] payloadBytes = payload.getBytes(StandardCharsets.US_ASCII);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(payloadBytes) + "."
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(signReconciliationCursor(payloadBytes));
+    }
+
+    private ReconciliationCursor decodeReconciliationCursor(String token, String ownerScope) {
+        try {
+            if (token.length() > 256) throw invalidReconciliationRequest();
+            String[] segments = token.split("\\.", -1);
+            if (segments.length != 2) throw invalidReconciliationRequest();
+            byte[] payload = Base64.getUrlDecoder().decode(segments[0]);
+            byte[] signature = Base64.getUrlDecoder().decode(segments[1]);
+            if (!MessageDigest.isEqual(signReconciliationCursor(payload), signature)) {
+                throw invalidReconciliationRequest();
+            }
+            String decoded = new String(payload, StandardCharsets.US_ASCII);
+            String[] parts = decoded.split(":", -1);
+            if (parts.length != 4 || !parts[3].equals(ownerScope)) {
+                throw invalidReconciliationRequest();
+            }
+            long ownerId = Long.parseLong(parts[0]);
+            long contributionId = Long.parseLong(parts[1]);
+            long revision = Long.parseLong(parts[2]);
+            if (ownerId < 1 || contributionId < 1 || revision < 0) {
+                throw invalidReconciliationRequest();
+            }
+            return new ReconciliationCursor(ownerId, contributionId, revision, ownerScope);
+        } catch (IllegalArgumentException failure) {
+            throw invalidReconciliationRequest();
+        }
+    }
+
+    private byte[] signReconciliationCursor(byte[] payload) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(reconciliationCursorKey, "HmacSHA256"));
+            return mac.doFinal(payload);
+        } catch (GeneralSecurityException impossible) {
+            throw new IllegalStateException("Reconciliation cursor signing is unavailable");
+        }
+    }
+
     @Transactional
     public KnowledgeContributionResponse update(long id, KnowledgeContributionRequest request) {
         User owner = requireEligibleAlumni();
@@ -100,6 +283,7 @@ public class KnowledgeContributionService {
         jdbc.update("UPDATE knowledge_contributions SET current_version=?, updated_at=CURRENT_TIMESTAMP(6) WHERE id=? AND owner_user_id=?",
                 next, id, owner.getId());
         audit(id, next, owner.getId(), "VERSION_CREATED", false, false);
+        advanceReconciliationRevision();
         return ownResponse(id, owner.getId());
     }
 
@@ -118,6 +302,7 @@ public class KnowledgeContributionService {
                 now, now, now, now.plusDays(freshnessDays), id, owner.getId());
         invalidateCachedAnswers(id, "contribution_republished");
         audit(id, base.version(), owner.getId(), "PUBLISHED", true, true);
+        advanceReconciliationRevision();
         return ownResponse(id, owner.getId());
     }
 
@@ -130,6 +315,7 @@ public class KnowledgeContributionService {
                 now, now, id, owner.getId());
         invalidateCachedAnswers(id, "contribution_withdrawn");
         audit(id, base.version(), owner.getId(), "WITHDRAWN", null, null);
+        advanceReconciliationRevision();
         return ownResponse(id, owner.getId());
     }
 
@@ -176,6 +362,7 @@ public class KnowledgeContributionService {
         }
         if (revoking) invalidateCachedAnswers(id, "consent_revoked");
         audit(id, base.version(), owner.getId(), "CONSENT_CHANGED", student, ai);
+        advanceReconciliationRevision();
         return ownResponse(id, owner.getId());
     }
 
@@ -425,6 +612,9 @@ public class KnowledgeContributionService {
 
     private static int boundedSize(int size) { return Math.max(1, Math.min(size, 50)); }
     private static String blankToNull(String s) { return s == null || s.isBlank() ? null : s.trim(); }
+    private record ReconciliationCursor(long ownerId, long contributionId, long revision,
+                                        String ownerScope) {}
+    private record ReconciliationBase(long ownerId, Base base) {}
     private record Base(long id, String status, int version, Integer publishedVersion, long versionId,
                         String category, String title, String narrative, String company, String role, Integer year,
                         boolean studentConsent, boolean aiConsent, LocalDateTime createdAt,
