@@ -14,6 +14,8 @@ Flyway is enabled for normal application startup, and Hibernate uses `ddl-auto=v
 | Pre-Flyway legacy schema with `users.password` | `db/migration`, `db/shared` | Baseline at version 1, then run the legacy conversion and hardening migrations. |
 | Unknown or inconsistent schema/history | None | Startup stops before migration; inspect and resolve the history explicitly. |
 
+The `local-test` Spring profile appends `db/local-test` to whichever recognized chain is selected. V27, which creates the reconciliation revision and Dataset V2 owner registry tables, exists only in that location. Normal, staging, and production profiles use the shared chain through V26 and do not receive these local-test tables. Local-test startup still requires the pinned loopback datasource guard and validates that Flyway reached V27. Do not use the local-test profile with a shared or production database.
+
 The SQL V1 history entry `create alumni connect schema` is shared by more than one historical route. If it appears without a successful chain-identifying migration, startup treats it as ambiguous and stops. The one recognized failed-V2 recovery is accepted only when the exact history rows and current normalized schema shape are verified; all other failed histories remain untouched and block startup.
 
 When a Flyway history table exists, the detected history is authoritative. An explicit `spring.flyway.locations` override must match the detected chain or startup fails before Flyway validation; it cannot silently redirect an existing database to another chain. For a database without Flyway history, an explicit locations override remains supported.

@@ -220,9 +220,6 @@ public final class MySqlTlsUrlPostProcessor implements EnvironmentPostProcessor,
             if (!attributes.isRegularFile()) {
                 throw new IllegalStateException("DB_CA_PEM_PATH resolved target is not a regular file");
             }
-            if (!Files.isReadable(resolvedPemPath)) {
-                throw new IllegalStateException("DB_CA_PEM_PATH resolved target is not readable by the application user");
-            }
             long fileSize = Files.size(resolvedPemPath);
             if (fileSize == 0 || fileSize > MAX_CA_FILE_BYTES) {
                 throw new IllegalStateException("DB_CA_PEM_PATH must contain a nonempty PEM CA bundle no larger than 1 MiB");

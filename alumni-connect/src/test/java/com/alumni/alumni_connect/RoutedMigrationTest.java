@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -101,6 +102,34 @@ class RoutedMigrationTest {
     }
 
     @Test
+    void reconciliationTablesAreAppliedOnlyFromTheLocalTestMigrationLocation() throws Exception {
+        String url = "jdbc:h2:mem:local_test_reconciliation_"
+                + UUID.randomUUID().toString().replace("-", "") + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
+        try (var connection = DriverManager.getConnection(url, "sa", "");
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE users (id BIGINT PRIMARY KEY, role VARCHAR(32), status VARCHAR(32), email_verified BOOLEAN NOT NULL DEFAULT FALSE)");
+            statement.execute("CREATE TABLE alumni_profiles (user_id BIGINT PRIMARY KEY, approval_status VARCHAR(32))");
+            statement.execute("CREATE TABLE otp_verifications (id BIGINT PRIMARY KEY, email VARCHAR(255), code_hash VARCHAR(255), purpose VARCHAR(64), attempt_count INT, consumed_at DATETIME, expiry DATETIME, verified BOOLEAN)");
+            statement.execute("CREATE TABLE events (id BIGINT PRIMARY KEY, attendee_count INT NOT NULL DEFAULT 0)");
+            statement.execute("INSERT INTO users (id, role, status) VALUES (1, 'ALUMNI', 'APPROVED')");
+            statement.execute("INSERT INTO alumni_profiles (user_id, approval_status) VALUES (1, 'PENDING')");
+        }
+        Flyway flyway = Flyway.configure()
+                .dataSource(url, "sa", "")
+                .locations("classpath:db/fresh", "classpath:db/shared", "classpath:db/local-test")
+                .baselineOnMigrate(true)
+                .baselineVersion("1")
+                .load();
+
+        assertEquals(20, flyway.migrate().migrationsExecuted);
+        assertEquals("27", flyway.info().current().getVersion().getVersion());
+        try (var connection = DriverManager.getConnection(url, "sa", "")) {
+            assertTrue(hasTable(connection, "knowledge_reconciliation_revision"));
+            assertTrue(hasTable(connection, "dataset_v2_registered_owner"));
+        }
+    }
+
+    @Test
     void sharedOutboxMigrationCanFollowLegacyV9() throws Exception {
         String url = "jdbc:h2:mem:legacy_outbox_" + UUID.randomUUID().toString().replace("-", "")
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
@@ -121,6 +150,8 @@ class RoutedMigrationTest {
 
         assertEquals(17, result.migrationsExecuted);
         assertEquals("26", flyway.info().current().getVersion().getVersion());
+        assertEquals(0, flyway.migrate().migrationsExecuted,
+                "shared V26 must not execute again once recorded");
         try (var connection = DriverManager.getConnection(url, "sa", "")) {
             assertTrue(hasTable(connection, "email_outbox"));
             assertTrue(hasColumn(connection, "email_outbox", "purpose"));
@@ -134,6 +165,8 @@ class RoutedMigrationTest {
             assertTrue(hasTable(connection, "knowledge_shared_answer_cache"));
             assertTrue(hasTable(connection, "knowledge_shared_answer_cache_source"));
             assertTrue(hasTable(connection, "knowledge_shared_answer_cache_lock"));
+            assertFalse(hasTable(connection, "knowledge_reconciliation_revision"));
+            assertFalse(hasTable(connection, "dataset_v2_registered_owner"));
             try (var statement = connection.createStatement();
                  var resultSet = statement.executeQuery(
                          "SELECT email_verified FROM users WHERE id = 1")) {
@@ -164,6 +197,8 @@ class RoutedMigrationTest {
                 .load();
         var result = flyway.migrate();
         assertEquals(19, result.migrationsExecuted);
+        assertEquals(0, flyway.migrate().migrationsExecuted,
+                "shared V26 must not execute again once recorded");
         assertEquals(expectedVersion, flyway.info().current().getVersion().getVersion());
 
         try (var connection = DriverManager.getConnection(url, "sa", "")) {
@@ -185,6 +220,8 @@ class RoutedMigrationTest {
             assertTrue(hasColumn(connection, "experience_claims", "analysis_method"));
             assertTrue(hasColumn(connection, "experience_claims", "ocr_status"));
             assertTrue(hasColumn(connection, "experience_claims", "claim_type"));
+            assertFalse(hasTable(connection, "knowledge_reconciliation_revision"));
+            assertFalse(hasTable(connection, "dataset_v2_registered_owner"));
             try (var statement = connection.createStatement();
                  var approval = statement.executeQuery("SELECT approval_status FROM alumni_profiles WHERE user_id = 1")) {
                 assertTrue(approval.next());

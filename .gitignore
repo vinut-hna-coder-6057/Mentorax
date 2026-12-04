@@ -3,6 +3,7 @@
 # =========================
 **/target/
 **/.m2/
+/.maven-home/
 *.class
 
 # =========================
@@ -49,6 +50,7 @@
 .env
 .env.*
 !.env.example
+/local_test_data/
 
 # Firebase / service account files
 **/google-services.json

@@ -1,6 +1,7 @@
 package com.alumni.alumni_connect;
 
 import com.alumni.alumni_connect.entity.User;
+import com.alumni.alumni_connect.dto.knowledge.KnowledgeReconciliationPage;
 import com.alumni.alumni_connect.config.KnowledgeCompanionTimingFilter;
 import com.alumni.alumni_connect.repository.UserRepository;
 import com.alumni.alumni_connect.security.JwtUtil;
@@ -20,22 +21,27 @@ import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.test.util.ReflectionTestUtils;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest
 @AutoConfigureMockMvc(addFilters = true)
 @Transactional
+@TestPropertySource(properties = "app.knowledge-reconciliation.revision-tracking-enabled=true")
 class KnowledgeContributionIntegrationTest {
     @Autowired MockMvc mvc;
     @Autowired UserRepository users;
@@ -56,6 +62,7 @@ class KnowledgeContributionIntegrationTest {
         jdbc.execute("CREATE TABLE IF NOT EXISTS knowledge_contribution_versions (id BIGINT AUTO_INCREMENT PRIMARY KEY, contribution_id BIGINT NOT NULL, version_number INT NOT NULL, category VARCHAR(32) NOT NULL, title VARCHAR(160) NOT NULL, narrative VARCHAR(6000) NOT NULL, company_name VARCHAR(150), job_role VARCHAR(150), experience_year SMALLINT, student_visibility_consent BOOLEAN NOT NULL DEFAULT FALSE, ai_retrieval_consent BOOLEAN NOT NULL DEFAULT FALSE, student_consent_at TIMESTAMP, ai_consent_at TIMESTAMP, created_by_user_id BIGINT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(contribution_id, version_number))");
         jdbc.execute("CREATE TABLE IF NOT EXISTS knowledge_contribution_entries (id BIGINT AUTO_INCREMENT PRIMARY KEY, version_id BIGINT NOT NULL, entry_type VARCHAR(32) NOT NULL, position_index SMALLINT NOT NULL, parent_position SMALLINT, value_text VARCHAR(1000), detail_text VARCHAR(2000), url VARCHAR(500), from_role VARCHAR(150), to_role VARCHAR(150), entry_year SMALLINT)");
         jdbc.execute("CREATE TABLE IF NOT EXISTS knowledge_contribution_audit (id BIGINT AUTO_INCREMENT PRIMARY KEY, contribution_id BIGINT NOT NULL, version_number INT NOT NULL, actor_user_id BIGINT NOT NULL, event_type VARCHAR(32) NOT NULL, student_visibility_consent BOOLEAN, ai_retrieval_consent BOOLEAN, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        jdbc.execute("CREATE TABLE IF NOT EXISTS knowledge_reconciliation_revision (id TINYINT PRIMARY KEY, revision BIGINT NOT NULL)");
         jdbc.execute("ALTER TABLE knowledge_contributions ADD COLUMN IF NOT EXISTS freshness_interval_days SMALLINT NOT NULL DEFAULT 180");
         jdbc.execute("ALTER TABLE knowledge_contributions ADD COLUMN IF NOT EXISTS freshness_reminders_enabled BOOLEAN NOT NULL DEFAULT TRUE");
         jdbc.execute("ALTER TABLE knowledge_contributions ADD COLUMN IF NOT EXISTS last_confirmed_at TIMESTAMP");
@@ -79,6 +86,8 @@ class KnowledgeContributionIntegrationTest {
         jdbc.update("DELETE FROM knowledge_contribution_audit");
         jdbc.update("DELETE FROM knowledge_contribution_versions");
         jdbc.update("DELETE FROM knowledge_contributions");
+        jdbc.update("DELETE FROM knowledge_reconciliation_revision");
+        jdbc.update("INSERT INTO knowledge_reconciliation_revision (id, revision) VALUES (1, 0)");
     }
 
     @Test
@@ -650,7 +659,10 @@ class KnowledgeContributionIntegrationTest {
         }
         jdbc.update("UPDATE knowledge_contributions SET reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=?",
                 java.time.LocalDateTime.now().minusDays(1), contributionId);
+        long beforeReminder = revisionValue();
         org.junit.jupiter.api.Assertions.assertEquals(1, freshness.dispatchDueReminders());
+        assertTrue(revisionValue() > beforeReminder,
+                "claiming a due reminder must advance the snapshot revision");
         org.junit.jupiter.api.Assertions.assertEquals(0, freshness.dispatchDueReminders());
         org.junit.jupiter.api.Assertions.assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM notifications WHERE type='KNOWLEDGE_FRESHNESS' AND email=?",
@@ -669,6 +681,175 @@ class KnowledgeContributionIntegrationTest {
         jdbc.update("UPDATE knowledge_contributions SET reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=?",
                 java.time.LocalDateTime.now().minusDays(1), contributionId);
         org.junit.jupiter.api.Assertions.assertEquals(0, freshness.dispatchDueReminders());
+    }
+
+    @Test
+    void reconciliationPagesAreOwnerScopedStableAndReadOnly() throws Exception {
+        User first = user("ALUMNI");
+        User second = user("ALUMNI");
+        mvc.perform(post("/api/alumni/knowledge").header("Authorization", bearer(first))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload("first draft")))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/api/alumni/knowledge").header("Authorization", bearer(second))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload("second draft")))
+                .andExpect(status().isCreated());
+        long beforeRead = jdbc.queryForObject(
+                "SELECT revision FROM knowledge_reconciliation_revision WHERE id=1", Long.class);
+
+        List<Long> owners = java.util.stream.Stream.of(first.getId(), second.getId()).sorted().toList();
+        KnowledgeReconciliationPage page1 = contributionService.listForReconciliation(owners, 1, null);
+        assertEquals(2, page1.totalRecords());
+        assertEquals(1, page1.contributions().size());
+        assertTrue(page1.hasNext());
+        assertNotNull(page1.nextCursor());
+        assertEquals(owners.get(0), page1.contributions().getFirst().ownerId());
+
+        KnowledgeReconciliationPage page2 = contributionService.listForReconciliation(
+                owners, 1, page1.nextCursor());
+        assertEquals(owners.get(1), page2.contributions().getFirst().ownerId());
+        assertFalse(page2.hasNext());
+        assertNull(page2.nextCursor());
+        assertEquals(page1.snapshotRevision(), page2.snapshotRevision());
+        assertEquals(beforeRead, jdbc.queryForObject(
+                "SELECT revision FROM knowledge_reconciliation_revision WHERE id=1", Long.class));
+
+        String[] cursorParts = page1.nextCursor().split("\\.", -1);
+        assertEquals(2, cursorParts.length);
+        String payload = cursorParts[0];
+        cursorParts[0] = (payload.charAt(0) == 'A' ? "B" : "A") + payload.substring(1);
+        ResponseStatusException tampered = assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(owners, 1, String.join(".", cursorParts)));
+        assertEquals(400, tampered.getStatusCode().value());
+        assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(owners, 1, "not-a-valid-cursor"));
+
+        assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(List.of(), 1, null));
+        assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(List.of(first.getId(), first.getId()), 1, null));
+        assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(owners, 51, null));
+        User student = user("STUDENT");
+        assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(List.of(student.getId()), 1, null));
+    }
+
+    @Test
+    void reconciliationCursorRejectsRevisionChangedByContributionMutation() throws Exception {
+        User first = user("ALUMNI");
+        User second = user("ALUMNI");
+        String firstResponse = mvc.perform(post("/api/alumni/knowledge")
+                        .header("Authorization", bearer(first)).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload("first draft")))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        mvc.perform(post("/api/alumni/knowledge").header("Authorization", bearer(second))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload("second draft")))
+                .andExpect(status().isCreated());
+        long firstId = objectMapper.readTree(firstResponse).get("id").asLong();
+        List<Long> owners = java.util.stream.Stream.of(first.getId(), second.getId()).sorted().toList();
+        KnowledgeReconciliationPage page1 = contributionService.listForReconciliation(owners, 1, null);
+        assertTrue(page1.hasNext());
+
+        mvc.perform(put("/api/alumni/knowledge/{id}", firstId)
+                        .header("Authorization", bearer(first)).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload("changed draft")))
+                .andExpect(status().isOk());
+        ResponseStatusException changed = assertThrows(ResponseStatusException.class,
+                () -> contributionService.listForReconciliation(owners, 1, page1.nextCursor()));
+        assertEquals(409, changed.getStatusCode().value());
+    }
+
+    @Test
+    void revisionAdvancesForContributionLifecycleAndFreshnessMutations() throws Exception {
+        User owner = user("ALUMNI");
+        String authorization = bearer(owner);
+        long beforeCreate = revisionValue();
+        String created = mvc.perform(post("/api/alumni/knowledge").header("Authorization", authorization)
+                        .contentType(MediaType.APPLICATION_JSON).content(payload("revision lifecycle")))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        long contributionId = objectMapper.readTree(created).get("id").asLong();
+        assertTrue(revisionValue() > beforeCreate, "create must advance the snapshot revision");
+
+        long beforeUpdate = revisionValue();
+        mvc.perform(put("/api/alumni/knowledge/{id}", contributionId).header("Authorization", authorization)
+                        .contentType(MediaType.APPLICATION_JSON).content(payload("revision lifecycle update")))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeUpdate, "version and entry writes must advance the snapshot revision");
+
+        long beforeConsent = revisionValue();
+        mvc.perform(patch("/api/alumni/knowledge/{id}/consent", contributionId)
+                        .header("Authorization", authorization).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"studentVisibilityConsent\":true,\"aiRetrievalConsent\":true}"))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeConsent, "consent changes must advance the snapshot revision");
+
+        long beforePublish = revisionValue();
+        mvc.perform(post("/api/alumni/knowledge/{id}/publish", contributionId)
+                        .header("Authorization", authorization).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"studentVisibilityConsent\":true,\"aiRetrievalConsent\":true}"))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforePublish, "publish must advance the snapshot revision");
+
+        long beforeFreshness = revisionValue();
+        mvc.perform(patch("/api/alumni/knowledge/{id}/freshness", contributionId)
+                        .header("Authorization", authorization).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"intervalDays\":90,\"remindersEnabled\":true}"))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeFreshness, "freshness configuration must advance the snapshot revision");
+
+        long beforeConfirm = revisionValue();
+        mvc.perform(post("/api/alumni/knowledge/{id}/freshness/confirm", contributionId)
+                        .header("Authorization", authorization))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeConfirm, "freshness confirmation must advance the snapshot revision");
+
+        long beforeWithdraw = revisionValue();
+        mvc.perform(post("/api/alumni/knowledge/{id}/withdraw", contributionId)
+                        .header("Authorization", authorization))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeWithdraw, "withdrawal must advance the snapshot revision");
+    }
+
+    @Test
+    void revisionAdvancesWhenAdminChangesAlumniEligibility() throws Exception {
+        User admin = user("ADMIN");
+        User owner = user("ALUMNI");
+
+        long beforeReject = revisionValue();
+        mvc.perform(put("/alumni/reject/{id}", owner.getId()).header("Authorization", bearer(admin)))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeReject, "alumni rejection must advance the snapshot revision");
+
+        long beforeApprove = revisionValue();
+        mvc.perform(put("/alumni/approve/{id}", owner.getId()).header("Authorization", bearer(admin)))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeApprove, "alumni approval must advance the snapshot revision");
+    }
+
+    @Test
+    void revisionAdvancesWhenAdministratorAddsAndDeletesAnAlumnus() throws Exception {
+        User admin = user("ADMIN");
+        long beforeAdd = revisionValue();
+        String response = mvc.perform(post("/alumni").header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Pending Synthetic\",\"email\":\"pending-"
+                                + UUID.randomUUID() + "@example.test\",\"password\":\"fixture-only-password\"}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        long ownerId = objectMapper.readTree(response).get("id").asLong();
+        assertTrue(revisionValue() > beforeAdd, "alumni creation must advance the snapshot revision");
+
+        // Approval creates/synchronizes the role profile so the existing delete path can run.
+        mvc.perform(put("/alumni/approve/{id}", ownerId).header("Authorization", bearer(admin)))
+                .andExpect(status().isOk());
+        long beforeDelete = revisionValue();
+        mvc.perform(delete("/alumni/{id}", ownerId).header("Authorization", bearer(admin)))
+                .andExpect(status().isOk());
+        assertTrue(revisionValue() > beforeDelete, "alumni deletion must advance the snapshot revision");
+    }
+
+    private long revisionValue() {
+        return jdbc.queryForObject(
+                "SELECT revision FROM knowledge_reconciliation_revision WHERE id=1", Long.class);
     }
 
     private User user(String role) {
