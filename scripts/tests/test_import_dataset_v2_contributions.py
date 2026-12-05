@@ -43,22 +43,24 @@ def fixture_documents():
                 "password": f"NEVER-PRINT-SOURCE-PASSWORD-{index}",
             },
         })
-        contributions.append({
-            "synthetic_contribution_id": f"SYN_CONTRIB_{index:03d}",
-            "synthetic_alumni_id": identity,
-            "is_synthetic": True,
-            "intended_lifecycle": ["create draft; do not publish in importer"],
-            "dataset_note": "Synthetic test record",
-            "request": {
-                "category": categories[(index - 1) % len(categories)],
-                "title": f"Synthetic contribution {index}",
-                "narrative": f"Synthetic narrative {index}.",
-                "companyName": "Example Co",
-                "jobRole": "Engineer",
-                "experienceYear": 2024,
-                "entries": [{"type": "TECHNOLOGY", "position": 0, "value": "Java"}],
-            },
-        })
+        for contribution_index in range(1, TOOL.CONTRIBUTIONS_PER_ACCOUNT + 1):
+            sequence = (index - 1) * TOOL.CONTRIBUTIONS_PER_ACCOUNT + contribution_index
+            contributions.append({
+                "synthetic_contribution_id": f"SYN_CONTRIB_{index:03d}_{contribution_index}",
+                "synthetic_alumni_id": identity,
+                "is_synthetic": True,
+                "intended_lifecycle": ["create draft; do not publish in importer"],
+                "dataset_note": "Synthetic test record",
+                "request": {
+                    "category": categories[(sequence - 1) % len(categories)],
+                    "title": f"Synthetic contribution {sequence}",
+                    "narrative": f"Synthetic narrative {sequence}.",
+                    "companyName": "Example Co",
+                    "jobRole": "Engineer",
+                    "experienceYear": 2024,
+                    "entries": [{"type": "TECHNOLOGY", "position": 0, "value": f"Java {sequence}"}],
+                },
+            })
     account_document = {"accounts": accounts}
     contribution_document = {
         "dataset_version": TOOL.EXPECTED_DATASET_VERSION,
@@ -103,13 +105,13 @@ def api_contribution(record, contribution_id):
 
 
 class DatasetValidationTests(unittest.TestCase):
-    def test_all_fifty_records_validate_offline_without_network(self):
+    def test_two_hundred_records_validate_offline_with_four_per_owner_without_network(self):
         contribution_document, account_document, dataset = validated_fixture()
         with mock.patch.object(TOOL, "http_request") as request:
-            self.assertEqual(len(dataset.records), 50)
-            self.assertEqual(len({r.source_id for r in dataset.records}), 50)
+            self.assertEqual(len(dataset.records), 200)
+            self.assertEqual(len({r.source_id for r in dataset.records}), 200)
             self.assertEqual(len({r.alumni_id for r in dataset.records}), 50)
-            self.assertEqual(sum(len(r.request["entries"]) for r in dataset.records), 50)
+            self.assertEqual(sum(len(r.request["entries"]) for r in dataset.records), 200)
             self.assertEqual(request.call_count, 0)
 
     def test_source_fingerprint_mismatch_is_rejected(self):
@@ -221,7 +223,7 @@ class DatasetValidationTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 result = TOOL.run(["--dry-run"])
         self.assertEqual(result, 0)
-        self.assertIn("Contribution records validated: 50/50", output.getvalue())
+        self.assertIn("Contribution records validated: 200/200", output.getvalue())
         self.assertIn("HTTP requests=0; database writes=0", output.getvalue())
         self.assertNotIn("NEVER-PRINT-SOURCE-PASSWORD", output.getvalue())
         self.assertEqual(request.call_count, 0)
@@ -274,7 +276,7 @@ class TargetAndFlagsTests(unittest.TestCase):
         def execute(*args, **kwargs):
             events.append("execute")
             self.assertTrue(kwargs["lock_already_acquired"])
-            return {"created": 0, "skipped": 50, "reconciled": 0, "unresolved": 0}
+            return {"created": 0, "skipped": 200, "reconciled": 0, "unresolved": 0}
 
         with mock.patch.object(TOOL, "_load_source_files", return_value=(dataset, ACCOUNT_TOOL)), \
                 mock.patch.object(TOOL, "import_execution_lock", side_effect=locked), \
@@ -1081,8 +1083,8 @@ class ReconciliationTests(unittest.TestCase):
         tokens = {}
         for index, record in enumerate(dataset.records, 1):
             state["records"].append(TOOL.state_entry(record, 1000 + index, "CONFIRMED"))
-            snapshots[record.source_id] = [api_contribution(record, 1000 + index)]
-            tokens[record.source_id] = f"header.payload.signature-{index}"
+            snapshots.setdefault(record.email.casefold(), []).append(api_contribution(record, 1000 + index))
+            tokens[record.email.casefold()] = f"header.payload.signature-{record.index:03d}"
         TOOL.validate_state_document(state, dataset)
         credentials = {record.email.casefold(): "P" * 43 for record in dataset.records}
         with mock.patch.object(TOOL, "_load_account_tool", return_value=ACCOUNT_TOOL), \
@@ -1100,7 +1102,7 @@ class ReconciliationTests(unittest.TestCase):
                 credentials_path=Path("C:/repo/local_test_data/dataset_v2_import_private/dataset_v2_test_credentials.json"),
                 preflight_fn=TOOL._preflight_accounts,
             )
-        self.assertEqual(result["skipped"], 50)
+        self.assertEqual(result["skipped"], 200)
         self.assertEqual(result["created"], 0)
         request.assert_not_called()
 
