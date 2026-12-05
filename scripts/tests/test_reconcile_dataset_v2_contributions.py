@@ -42,7 +42,7 @@ def owner_id_for(record):
 
 def profile_for(record):
     return {
-        "id": record.index,
+        "id": owner_id_for(record),
         "name": "Synthetic Person",
         "email": record.email,
         "role": "ALUMNI",
