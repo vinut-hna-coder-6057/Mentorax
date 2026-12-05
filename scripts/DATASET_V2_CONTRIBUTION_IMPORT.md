@@ -2,8 +2,8 @@
 
 `import_dataset_v2_contributions.py` is an offline dry-run by default. It reads
 `contributions.json` and `accounts_test_only.json` from the current user's
-Downloads folder, validates both pinned fingerprints, and reports the 50 source
-records without contacting the backend. It does not read the importer
+Downloads folder, validates both pinned fingerprints, and reports the 200 source
+contributions mapped four each to the 50 pinned alumni identities without contacting the backend. It does not read the importer
 credentials or either preflight token in dry-run mode, and it does not create
 the private directory or import state.
 
@@ -13,7 +13,7 @@ python .\scripts\import_dataset_v2_contributions.py --dry-run
 
 ## Read-only Dataset V2 contribution reconciliation
 
-`reconcile_dataset_v2_contributions.py` checks the pinned 50-record contribution
+`reconcile_dataset_v2_contributions.py` checks the pinned 200-record contribution
 source against each registered Dataset V2 alumni owner's existing contributions through the
 local backend API. It validates the source fingerprints and mapping first,
 accepts only `http://127.0.0.1:18080`, verifies the connected peer, uses a
@@ -54,8 +54,8 @@ backend, run the dedicated validation-only mode from the repository root:
   --validate-only
 ```
 
-This mode uses the same secure path checks, pinned fingerprints, and 50-owner
-mapping validation as reconciliation. It exits immediately with a sanitized
+This mode uses the same secure path checks, pinned fingerprints, and 200-contribution / 50-owner
+mapping validation (exactly four contributions per owner) as reconciliation. It exits immediately with a sanitized
 count and fingerprint-status summary. Its output confirms zero JWT prompts,
 HTTP requests, database writes, and import operations. It does not validate or
 use `--api-url`. A failed validation returns a nonzero exit code without
@@ -94,6 +94,12 @@ as part of implementation or tests:
 Tests use synthetic in-memory responses and temporary files; they do not contact
 the backend. Reconciliation is not an import-readiness decision and does not
 alter the importer state file.
+
+## 200-contribution source and company scenario labels
+
+The current importer source contract is exactly 200 synthetic contribution records across the existing 50 synthetic alumni identities (four contributions per owner). See `DATASET_V2_200_CONTRIBUTIONS.md` for the category mix, source fingerprint, and safety rules. The corpus contains both service-based and product-based company scenario labels. Those labels are fictional test tags only; they do not change or verify any account profile employment history.
+
+The source and its separate curator manifest are distributed as external files and must be placed at the exact approved Downloads paths named above. Do not commit the synthetic corpus to production resources or use it to publish alumni knowledge. The manifest is never an API request payload.
 
 ## Isolated importer storage
 
@@ -196,7 +202,7 @@ is reconciled through a read-only owner listing and is never automatically
 retried. A verified contribution whose state mapping cannot be persisted stops
 the batch and requires read-only owner reconciliation before resume.
 
-Each created record must verify as version 1 `DRAFT`, unpublished, with student
+Each of the 200 created contribution records must verify as version 1 `DRAFT`, unpublished, with student
 visibility and AI retrieval consent both false. The importer does not call
 publish, consent, retrieval, embedding, or indexing endpoints.
 

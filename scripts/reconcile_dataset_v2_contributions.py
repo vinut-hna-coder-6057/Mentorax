@@ -292,7 +292,7 @@ class _SelectiveJsonReader:
             return records
         while True:
             records.append(self._account_record(outer_fields, signup_fields, allowed_signup))
-            if len(records) > IMPORTER.EXPECTED_COUNT:
+            if len(records) > IMPORTER.EXPECTED_ACCOUNT_COUNT:
                 raise ReconciliationError("ACCOUNT_SOURCE_COUNT_MISMATCH")
             self._space()
             delimiter = self._take()
@@ -350,7 +350,7 @@ def load_reconciliation_account_records(account_path: Path, repository_root: Pat
             records = _SelectiveJsonReader(source).read_accounts(
                 outer_fields, signup_fields, account_tool.SUPPORTED_SIGNUP_FIELDS,
             )
-        if len(records) != IMPORTER.EXPECTED_COUNT:
+        if len(records) != IMPORTER.EXPECTED_ACCOUNT_COUNT:
             raise ReconciliationError("ACCOUNT_SOURCE_COUNT_MISMATCH")
         seen_ids = set()
         seen_emails = set()
@@ -491,20 +491,31 @@ IMPORTER = _load_importer_module()
 
 
 def validate_dataset(dataset) -> None:
-    """Recheck the pins and one-to-one owner mapping before any prompt or HTTP call."""
+    """Validate 200 unique contributions across exactly 50 owners before any request."""
     if (dataset.fingerprint != IMPORTER.EXPECTED_CONTRIBUTION_FINGERPRINT
             or dataset.account_fingerprint != IMPORTER.EXPECTED_ACCOUNT_FINGERPRINT):
         raise ReconciliationError("SOURCE_FINGERPRINT_MISMATCH")
-    if len(dataset.records) != IMPORTER.EXPECTED_COUNT:
+    if len(dataset.records) != IMPORTER.EXPECTED_CONTRIBUTION_COUNT:
         raise ReconciliationError("SOURCE_COUNT_MISMATCH")
     source_ids = [record.source_id for record in dataset.records]
     owner_ids = [record.alumni_id for record in dataset.records]
     emails = [record.email.strip().casefold() for record in dataset.records]
     if (any(not isinstance(value, str) or not value.strip() for value in source_ids + owner_ids + emails)
-            or len(set(source_ids)) != IMPORTER.EXPECTED_COUNT
-            or len(set(owner_ids)) != IMPORTER.EXPECTED_COUNT
-            or len(set(emails)) != IMPORTER.EXPECTED_COUNT):
+            or len(set(source_ids)) != IMPORTER.EXPECTED_CONTRIBUTION_COUNT
+            or len(set(owner_ids)) != IMPORTER.EXPECTED_ACCOUNT_COUNT
+            or len(set(emails)) != IMPORTER.EXPECTED_ACCOUNT_COUNT):
         raise ReconciliationError("OWNER_MAPPING_INVALID")
+    owner_counts = {}
+    owner_emails = {}
+    for record in dataset.records:
+        owner_counts[record.alumni_id] = owner_counts.get(record.alumni_id, 0) + 1
+        key = record.alumni_id
+        email = record.email.strip().casefold()
+        if key in owner_emails and owner_emails[key] != email:
+            raise ReconciliationError("OWNER_MAPPING_INVALID")
+        owner_emails[key] = email
+    if set(owner_counts.values()) != {IMPORTER.CONTRIBUTIONS_PER_ACCOUNT}:
+        raise ReconciliationError("OWNER_DISTRIBUTION_INVALID")
 
 
 def _validation_only_summary(dataset=None, *, passed: bool = False) -> dict:
@@ -675,14 +686,21 @@ def _validate_contribution(row: object) -> dict:
 
 def _resolve_owner_ids(dataset, token: str, get_json: Callable) -> dict[str, int]:
     by_email: dict[str, int] = {}
+    owner_email_pairs = {}
     for record in dataset.records:
+        key = record.email.strip().casefold()
+        prior_email = owner_email_pairs.get(record.alumni_id)
+        if prior_email is not None and prior_email != key:
+            raise ReconciliationError("OWNER_MAPPING_INVALID")
+        owner_email_pairs[record.alumni_id] = key
+        if key in by_email:
+            continue
         profile = get_json("/users/email/" + quote(record.email, safe=""), token)
         _validate_profile(profile, record.email)
-        key = record.email.strip().casefold()
-        if key in by_email or profile["id"] in by_email.values():
+        if profile["id"] in by_email.values():
             raise ReconciliationError("OWNER_MAPPING_INVALID")
         by_email[key] = profile["id"]
-    if len(by_email) != IMPORTER.EXPECTED_COUNT:
+    if len(by_email) != IMPORTER.EXPECTED_ACCOUNT_COUNT:
         raise ReconciliationError("OWNER_MAPPING_INVALID")
     return by_email
 
@@ -794,7 +812,9 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     if not _valid_token(token):
         raise ReconciliationError("AUTHENTICATION_FAILED")
     base_report = {
-        "type": "summary", "owners_total": IMPORTER.EXPECTED_COUNT,
+        "type": "summary", "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
+        "contributions_total": IMPORTER.EXPECTED_CONTRIBUTION_COUNT,
+        "contributions_per_owner": IMPORTER.CONTRIBUTIONS_PER_ACCOUNT,
         "source_fingerprint_verified": True, "http_methods": ["GET"],
         "informational_only": True, "import_authorized": False,
         "import_performed": False,
@@ -813,25 +833,49 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     grouped: dict[int, list[dict]] = {owner_id: [] for owner_id in owner_ids}
     for row in rows:
         grouped[row["ownerId"]].append(row)
-    owner_summaries = []
+    records_by_email: dict[str, list] = {}
     for record in dataset.records:
-        owner_id = owner_ids_by_email[record.email.strip().casefold()]
+        records_by_email.setdefault(record.email.strip().casefold(), []).append(record)
+    owner_summaries = []
+    for email, owner_records in sorted(records_by_email.items()):
+        owner_id = owner_ids_by_email[email]
         owner_rows = grouped[owner_id]
-        summaries = [_classify_row(record, row) for row in owner_rows]
-        if not owner_rows:
-            result = "NO_CONTRIBUTIONS"
-        elif len(owner_rows) > 1:
+        contribution_summaries = []
+        matched_row_ids: set[int] = set()
+        has_missing = False
+        has_duplicate = False
+        for record in owner_records:
+            matching = [row for row in owner_rows if IMPORTER.response_matches_request(row, record.request)]
+            if len(matching) > 1:
+                has_duplicate = True
+            if len(matching) == 0:
+                has_missing = True
+            for row in matching:
+                matched_row_ids.add(row["id"])
+            contribution_summaries.append({
+                "source_contribution_id": record.source_id,
+                "synthetic_alumni_id": record.alumni_id,
+                "result": ("CONTENT_MATCH" if len(matching) == 1
+                           and _classify_row(record, matching[0])["classification"] == "CONTENT_MATCH"
+                           else "MULTIPLE_MATCHES" if len(matching) > 1 else "NO_MATCH"),
+                "contributions": [_classify_row(record, row) for row in matching],
+            })
+        unknown_rows = [row for row in owner_rows if row["id"] not in matched_row_ids]
+        if unknown_rows:
+            result = "UNRESOLVED_UNKNOWN_CONTRIBUTIONS"
+        elif has_duplicate:
             result = "MULTIPLE_CONTRIBUTIONS"
-        elif summaries[0]["classification"] == "CONTENT_MATCH":
-            result = "CONTENT_MATCH"
+        elif has_missing:
+            result = "PARTIAL_CONTRIBUTIONS"
         else:
-            result = "UNRESOLVED"
+            result = "CONTENT_MATCH"
         owner_summaries.append({
-            "source_contribution_id": record.source_id,
-            "synthetic_alumni_id": record.alumni_id,
+            "synthetic_alumni_id": owner_records[0].alumni_id,
             "result": result,
+            "expected_contribution_count": len(owner_records),
             "observed_contribution_count": len(owner_rows),
-            "contributions": summaries,
+            "matched_contribution_count": len(matched_row_ids),
+            "contributions": contribution_summaries,
             "api_response_validated": True,
             "pagination_completeness": "VERIFIED",
             "reconciled": False,
@@ -839,7 +883,7 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     return {
         **base_report,
         "status": "COMPLETE",
-        "owners_api_responses_validated": IMPORTER.EXPECTED_COUNT,
+        "owners_api_responses_validated": IMPORTER.EXPECTED_ACCOUNT_COUNT,
         "pagination_completeness": "VERIFIED",
         "snapshot_consistency": "VERIFIED",
         "contributions_observed": len(rows),
@@ -987,7 +1031,7 @@ def run(argv: list[str] | None = None, *, dataset_loader: Callable | None = None
         token = collect_admin_token(provider)
     except KeyboardInterrupt:
         print(json.dumps({"status": "INCOMPLETE", "error": "INTERRUPTED",
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     except ReconciliationError as error:
@@ -998,14 +1042,14 @@ def run(argv: list[str] | None = None, *, dataset_loader: Callable | None = None
         }
         error_code = error.code if error.code in safe_codes else "TOKEN_INPUT_FAILED"
         print(json.dumps({"status": "INCOMPLETE", "error": error_code,
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     try:
         report = reconcile_dataset(dataset, token, reader)
     except KeyboardInterrupt:
         print(json.dumps({"status": "INCOMPLETE", "error": "INTERRUPTED",
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     finally:
