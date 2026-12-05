@@ -24,7 +24,7 @@ Every contribution has a unique source ID and maps to one of the existing 50 syn
 
 The current source fingerprint is:
 
-`0031555540d08c043673d34940f2780fa56ea3c26e80917687eb401198063385`
+`78b88bd3f60a60c80dc9cf9133495243ff248150da0e87d625c94194f067af51`
 
 The account identity fingerprint remains unchanged:
 
