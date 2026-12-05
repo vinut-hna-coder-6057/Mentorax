@@ -142,11 +142,11 @@ class DatasetValidationTests(unittest.TestCase):
                                     expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
                                     account_tool=ACCOUNT_TOOL)
 
-    def test_duplicate_alumni_mappings_are_rejected(self):
+    def test_unbalanced_owner_distribution_is_rejected(self):
         contribution_document, account_document = fixture_documents()
-        contribution_document["contributions"][1]["synthetic_alumni_id"] = \
+        contribution_document["contributions"][4]["synthetic_alumni_id"] = \
             contribution_document["contributions"][0]["synthetic_alumni_id"]
-        with self.assertRaisesRegex(TOOL.ImporterError, "duplicate alumni mappings"):
+        with self.assertRaisesRegex(TOOL.ImporterError, "exactly four contributions"):
             TOOL.validate_documents(contribution_document, account_document["accounts"],
                                     expected_contribution_fingerprint=TOOL.contribution_fingerprint(contribution_document),
                                     expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
