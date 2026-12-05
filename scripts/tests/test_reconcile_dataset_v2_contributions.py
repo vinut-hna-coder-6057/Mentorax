@@ -185,7 +185,7 @@ class ReconciliationTests(unittest.TestCase):
         get_json, _ = self.get_json_for(
             self.dataset, reconciliation_pages(rows))
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
-        self.assertEqual(next(owner for owner in report["owners"] if owner["synthetic_alumni_id"] == self.record.alumni_id)["result"], "PARTIAL_CONTRIBUTIONS")
+        self.assertEqual(next(owner for owner in report["owners"] if owner["synthetic_alumni_id"] == self.record.alumni_id)["result"], "UNRESOLVED_UNKNOWN_CONTRIBUTIONS")
         first_owner = next(owner for owner in report["owners"]
                            if owner["synthetic_alumni_id"] == self.record.alumni_id)
         first_result = next(item for item in first_owner["contributions"]
