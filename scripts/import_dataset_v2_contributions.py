@@ -33,9 +33,12 @@ from typing import Callable
 from urllib.parse import quote, urlsplit
 
 
-EXPECTED_COUNT = 50
+EXPECTED_ACCOUNT_COUNT = 50
+EXPECTED_CONTRIBUTION_COUNT = 200
+CONTRIBUTIONS_PER_ACCOUNT = 4
+EXPECTED_COUNT = EXPECTED_ACCOUNT_COUNT
 EXPECTED_DATASET_VERSION = "1.0.0"
-EXPECTED_CONTRIBUTION_FINGERPRINT = "d376827927df127662482afe1f7a1bddd4b7c1955cb807c4ee8039894c2e81c5"
+EXPECTED_CONTRIBUTION_FINGERPRINT = "0031555540d08c043673d34940f2780fa56ea3c26e80917687eb401198063385"
 EXPECTED_ACCOUNT_FINGERPRINT = "cbf96aa9649c823c7c11db2c5512f47420ec50199cf5dbb97a5bf0d62832afdd"
 EXPECTED_API_URL = "http://127.0.0.1:18080"
 EXPECTED_API_HOST = "127.0.0.1"
@@ -271,7 +274,7 @@ def validate_documents(
         raise ImporterError("Contribution dataset is not marked synthetic.")
     if contribution_fingerprint(contribution_document) != expected_contribution_fingerprint:
         raise ImporterError("Contribution source fingerprint does not match the audited source.")
-    if not isinstance(account_records, list) or len(account_records) != EXPECTED_COUNT:
+    if not isinstance(account_records, list) or len(account_records) != EXPECTED_ACCOUNT_COUNT:
         raise ImporterError("Account source must contain exactly 50 validated alumni identities.")
     if account_tool is None:
         raise ImporterError("Account source validator is unavailable.")
@@ -303,15 +306,15 @@ def validate_documents(
             raise ImporterError("Account source contains duplicate alumni mappings.")
         by_synthetic_id[synthetic_id] = account
         account_emails.add(normalized_email)
-    if len(by_synthetic_id) != EXPECTED_COUNT or len(account_emails) != EXPECTED_COUNT:
+    if len(by_synthetic_id) != EXPECTED_ACCOUNT_COUNT or len(account_emails) != EXPECTED_ACCOUNT_COUNT:
         raise ImporterError("Account source must contain 50 unique synthetic alumni mappings.")
 
     rows = contribution_document.get("contributions")
-    if not isinstance(rows, list) or len(rows) != EXPECTED_COUNT:
-        raise ImporterError("Contribution dataset must contain exactly 50 records.")
+    if not isinstance(rows, list) or len(rows) != EXPECTED_CONTRIBUTION_COUNT:
+        raise ImporterError("Contribution dataset must contain exactly 200 records.")
     source_ids: set[str] = set()
     mapped_alumni: set[str] = set()
-    mapped_emails: set[str] = set()
+    owner_payloads: dict[str, set[str]] = {}
     records: list[ContributionRecord] = []
     for index, row in enumerate(rows, 1):
         label = f"Contribution record {index:02d}"
@@ -325,17 +328,12 @@ def validate_documents(
             raise ImporterError(f"{label} is missing its source identity.")
         if source_id in source_ids:
             raise ImporterError("Contribution dataset contains duplicate source IDs.")
-        if alumni_id in mapped_alumni:
-            raise ImporterError("Contribution dataset contains duplicate alumni mappings.")
         source_ids.add(source_id)
         mapped_alumni.add(alumni_id)
         account = by_synthetic_id.get(alumni_id)
         if account is None:
             raise ImporterError(f"{label} does not map to the audited account identity source.")
         email = account["email"].strip()
-        if email.casefold() in mapped_emails:
-            raise ImporterError("Contribution dataset contains duplicate mapped alumni emails.")
-        mapped_emails.add(email.casefold())
         if row.get("is_synthetic") is not True:
             raise ImporterError(f"{label} is not marked synthetic.")
 
@@ -401,20 +399,28 @@ def validate_documents(
                 raise ImporterError(f"{label} entry {entry_index} has no value or role transition.")
         if any(count > ENTRY_LIMITS[entry_type] for entry_type, count in counts.items()):
             raise ImporterError(f"{label} exceeds a per-type entry limit.")
+        payload_sha = sha256_json(request)
+        owner_hashes = owner_payloads.setdefault(alumni_id, set())
+        if payload_sha in owner_hashes:
+            raise ImporterError(f"{label} duplicates another contribution payload for the same owner.")
+        owner_hashes.add(payload_sha)
         records.append(ContributionRecord(
             index=index,
             source_id=source_id,
             alumni_id=alumni_id,
             email=email,
             request=request,
-            payload_sha256=sha256_json(request),
+            payload_sha256=payload_sha,
         ))
 
-    if len(source_ids) != EXPECTED_COUNT or len(mapped_alumni) != EXPECTED_COUNT \
-            or len(mapped_emails) != EXPECTED_COUNT:
-        raise ImporterError("Contribution source IDs and alumni mappings must each be unique and complete.")
+    if len(source_ids) != EXPECTED_CONTRIBUTION_COUNT or len(mapped_alumni) != EXPECTED_ACCOUNT_COUNT:
+        raise ImporterError("Contribution source IDs and alumni mappings must be complete.")
     if mapped_alumni != set(by_synthetic_id):
-        raise ImporterError("Contribution records do not map one-to-one to all audited account identities.")
+        raise ImporterError("Contribution records must cover all 50 audited account identities.")
+    owner_counts = Counter(record.alumni_id for record in records)
+    if (len(owner_counts) != EXPECTED_ACCOUNT_COUNT
+            or any(count != CONTRIBUTIONS_PER_ACCOUNT for count in owner_counts.values())):
+        raise ImporterError("Each of the 50 alumni identities must map to exactly four contributions.")
     return ValidatedDataset(
         dataset_version=contribution_document["dataset_version"],
         fingerprint=contribution_fingerprint(contribution_document),
@@ -551,7 +557,6 @@ def validate_state_document(state: object, dataset: ValidatedDataset) -> dict:
         raise ImporterError("Import state records are malformed.")
     known = {record.source_id: record for record in dataset.records}
     source_ids: set[str] = set()
-    alumni_ids: set[str] = set()
     generated_ids: set[int] = set()
     for row in rows:
         if not isinstance(row, dict) or set(row) != STATE_FIELDS:
@@ -585,11 +590,10 @@ def validate_state_document(state: object, dataset: ValidatedDataset) -> dict:
         except (AttributeError, TypeError, ValueError):
             raise ImporterError("Import state contains an invalid timestamp.") from None
         source_ids.add(source_id)
-        alumni_ids.add(record.alumni_id)
         if generated_id is not None:
             generated_ids.add(generated_id)
-    if len(source_ids) != len(alumni_ids):
-        raise ImporterError("Import state contains duplicate alumni mappings.")
+    if len(source_ids) > EXPECTED_CONTRIBUTION_COUNT:
+        raise ImporterError("Import state contains too many contribution mappings.")
     return state
 
 
@@ -995,21 +999,19 @@ def is_safe_draft(response: dict) -> bool:
 def reconcile_record(record: ContributionRecord, owner_rows: list[dict], state_row: dict | None) -> tuple[str, dict | None]:
     matching = [row for row in owner_rows if response_matches_request(row, record.request)]
     if state_row is not None:
-        if len(owner_rows) != 1 or len(matching) != 1:
-            raise ImporterError(f"Stored import mapping did not reconcile for record #{record.index:02d}.")
+        if len(matching) != 1:
+            raise ImporterError(f"Stored import mapping did not reconcile for record #{record.index:03d}.")
         row = matching[0]
         if row.get("id") != state_row["generatedContributionId"] or not is_safe_draft(row):
-            raise ImporterError(f"Stored import mapping lifecycle mismatch for record #{record.index:02d}.")
+            raise ImporterError(f"Stored import mapping lifecycle mismatch for record #{record.index:03d}.")
         return "SKIP_CONFIRMED", None
     if len(matching) > 1:
-        raise ImporterError(f"Duplicate matching contributions found for record #{record.index:02d}.")
+        raise ImporterError(f"Duplicate matching contributions found for record #{record.index:03d}.")
     if matching:
         row = matching[0]
-        if len(owner_rows) != 1 or not is_safe_draft(row):
-            raise ImporterError(f"Existing contribution is not an unambiguous draft for record #{record.index:02d}.")
+        if not is_safe_draft(row):
+            raise ImporterError(f"Existing contribution is not a safe draft for record #{record.index:03d}.")
         return "RECONCILE_EXISTING", row
-    if owner_rows:
-        raise ImporterError(f"Unexpected owner contribution prevents safe import for record #{record.index:02d}.")
     return "CREATE", None
 
 
@@ -1058,9 +1060,14 @@ def _load_all_owner_snapshots(dataset: ValidatedDataset, credentials: dict[str, 
     tokens: dict[str, str] = {}
     snapshots: dict[str, list[dict]] = {}
     for record in dataset.records:
-        token = login_owner(record, credentials[record.email.casefold()], transport)
-        tokens[record.source_id] = token
-        snapshots[record.source_id] = list_owner_contributions(token, transport)
+        owner_key = record.email.strip().casefold()
+        if owner_key in tokens:
+            continue
+        token = login_owner(record, credentials[owner_key], transport)
+        tokens[owner_key] = token
+        snapshots[owner_key] = list_owner_contributions(token, transport)
+    if len(tokens) != EXPECTED_ACCOUNT_COUNT:
+        raise ImporterError("Could not authenticate and snapshot all 50 alumni owners.")
     return tokens, snapshots
 
 
@@ -1195,7 +1202,8 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
     plans: dict[str, tuple[str, dict | None]] = {}
     mapped = state_index(state)
     for record in dataset.records:
-        plan = reconcile_record(record, snapshots[record.source_id], mapped.get(record.source_id))
+        owner_key = record.email.strip().casefold()
+        plan = reconcile_record(record, snapshots[owner_key], mapped.get(record.source_id))
         plans[record.source_id] = plan
         if plan[0] == "RECONCILE_EXISTING":
             _persist_state_entry(state, record, plan[1], "RECONCILED_EXISTING", state_path,
@@ -1212,7 +1220,8 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
 
         # Recheck local state and the owner listing immediately before each POST.
         current_state = state_index(state).get(record.source_id)
-        fresh_rows = list_owner_contributions(tokens[record.source_id], transport)
+        owner_key = record.email.strip().casefold()
+        fresh_rows = list_owner_contributions(tokens[owner_key], transport)
         current_action, current_row = reconcile_record(record, fresh_rows, current_state)
         if current_action == "SKIP_CONFIRMED":
             skipped += 1
@@ -1229,19 +1238,19 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
             response = transport(
                 "POST", "/api/alumni/knowledge",
                 body=canonical_json(record.request),
-                bearer_token=tokens[record.source_id],
+                bearer_token=tokens[record.email.strip().casefold()],
             )
         except (Exception, KeyboardInterrupt):
             # All transport failures after a write may be ambiguous. Reconcile
             # once using a read-only owner list, persist only verified outcome,
             # then stop. There is deliberately no automatic POST retry.
             _reconcile_ambiguous_and_stop(
-                record, tokens[record.source_id], transport, state, state_path,
+                record, tokens[record.email.strip().casefold()], transport, state, state_path,
                 repository_root, dataset, None,
             )
         if response.status != 201:
             _reconcile_ambiguous_and_stop(
-                record, tokens[record.source_id], transport, state, state_path,
+                record, tokens[record.email.strip().casefold()], transport, state, state_path,
                 repository_root, dataset, response,
             )
         try:
@@ -1251,14 +1260,14 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
                 raise ImporterError("Create response did not include a valid generated ID.")
             verified = _api_json(
                 transport, "GET", f"/api/alumni/knowledge/{generated_id}",
-                bearer_token=tokens[record.source_id],
+                bearer_token=tokens[record.email.strip().casefold()],
             )
             if (not isinstance(verified, dict) or verified.get("id") != generated_id
                     or not is_safe_draft(verified) or not response_matches_request(verified, record.request)):
                 raise ImporterError("Post-create API verification did not match the source record.")
         except (Exception, KeyboardInterrupt):
             _reconcile_ambiguous_and_stop(
-                record, tokens[record.source_id], transport, state, state_path,
+                record, tokens[record.email.strip().casefold()], transport, state, state_path,
                 repository_root, dataset, response,
             )
         _persist_state_entry(state, record, verified, "CONFIRMED", state_path,
@@ -1282,7 +1291,7 @@ def _reconcile_ambiguous_and_stop(record: ContributionRecord, token: str, transp
     try:
         rows = list_owner_contributions(token, transport)
         matches = [row for row in rows if response_matches_request(row, record.request)]
-        if len(matches) == 1 and len(rows) == 1 and is_safe_draft(matches[0]) \
+        if len(matches) == 1 and is_safe_draft(matches[0]) \
                 and (possible_id is None or matches[0].get("id") == possible_id):
             _persist_state_entry(state, record, matches[0], "RECONCILED_EXISTING", state_path,
                                  repository_root, dataset)
@@ -1354,8 +1363,8 @@ def run(argv: list[str] | None = None) -> int:
         print("Mentorax Dataset V2 contribution import dry run" if not args.execute
               else "Mentorax Dataset V2 contribution import execution")
         print(f"Source fingerprint: {dataset.fingerprint}")
-        print(f"Contribution records validated: {len(dataset.records)}/{EXPECTED_COUNT}")
-        print(f"Unique alumni mappings: {len({record.alumni_id for record in dataset.records})}/{EXPECTED_COUNT}")
+        print(f"Contribution records validated: {len(dataset.records)}/{EXPECTED_CONTRIBUTION_COUNT}")
+        print(f"Unique alumni mappings: {len({record.alumni_id for record in dataset.records})}/{EXPECTED_ACCOUNT_COUNT}")
         print(f"API target: {args.api_url}")
         confirmed, reconciled, unresolved = state_summary(state)
         remaining = len(dataset.records) - confirmed - reconciled
@@ -1374,7 +1383,7 @@ def run(argv: list[str] | None = None) -> int:
               f"database writes={0 if not args.execute else 'not started'}")
         print("Record | Source ID | Alumni dataset ID | Category | Entries | Validation")
         for record in dataset.records:
-            print(f"{record.index:02d} | {record.source_id} | {record.alumni_id} | "
+            print(f"{record.index:03d} | {record.source_id} | {record.alumni_id} | "
                   f"{record.request['category']} | {len(record.request['entries'])} | VALID")
         for row in state["records"]:
             print(f"State | {row['sourceContributionId']} | {row['syntheticAlumniId']} | "
