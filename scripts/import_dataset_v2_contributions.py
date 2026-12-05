@@ -996,6 +996,29 @@ def is_safe_draft(response: dict) -> bool:
     )
 
 
+def validate_owner_snapshot(dataset: ValidatedDataset, record: ContributionRecord,
+                            owner_rows: list[dict]) -> None:
+    """Reject owner records that cannot be uniquely attributed to this synthetic corpus."""
+    expected = [item for item in dataset.records
+                if item.email.strip().casefold() == record.email.strip().casefold()]
+    seen_sources: set[str] = set()
+    seen_ids: set[int] = set()
+    for row in owner_rows:
+        if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1:
+            raise ImporterError(f"Owner snapshot is invalid for account #{record.index:03d}.")
+        if row["id"] in seen_ids:
+            raise ImporterError(f"Owner snapshot contains duplicate IDs for account #{record.index:03d}.")
+        seen_ids.add(row["id"])
+        matches = [item for item in expected if response_matches_request(row, item.request)]
+        if len(matches) != 1 or matches[0].source_id in seen_sources:
+            raise ImporterError(
+                f"Owner snapshot contains an unknown or duplicate contribution for account #{record.index:03d}."
+            )
+        if not is_safe_draft(row):
+            raise ImporterError(f"Owner snapshot contains a non-draft contribution for account #{record.index:03d}.")
+        seen_sources.add(matches[0].source_id)
+
+
 def reconcile_record(record: ContributionRecord, owner_rows: list[dict], state_row: dict | None) -> tuple[str, dict | None]:
     matching = [row for row in owner_rows if response_matches_request(row, record.request)]
     if state_row is not None:
@@ -1203,6 +1226,7 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
     mapped = state_index(state)
     for record in dataset.records:
         owner_key = record.email.strip().casefold()
+        validate_owner_snapshot(dataset, record, snapshots[owner_key])
         plan = reconcile_record(record, snapshots[owner_key], mapped.get(record.source_id))
         plans[record.source_id] = plan
         if plan[0] == "RECONCILE_EXISTING":
@@ -1222,6 +1246,7 @@ def _execute_import_body(dataset: ValidatedDataset, *, api_url: str, repository_
         current_state = state_index(state).get(record.source_id)
         owner_key = record.email.strip().casefold()
         fresh_rows = list_owner_contributions(tokens[owner_key], transport)
+        validate_owner_snapshot(dataset, record, fresh_rows)
         current_action, current_row = reconcile_record(record, fresh_rows, current_state)
         if current_action == "SKIP_CONFIRMED":
             skipped += 1
@@ -1290,6 +1315,7 @@ def _reconcile_ambiguous_and_stop(record: ContributionRecord, token: str, transp
             pass
     try:
         rows = list_owner_contributions(token, transport)
+        validate_owner_snapshot(dataset, record, rows)
         matches = [row for row in rows if response_matches_request(row, record.request)]
         if len(matches) == 1 and is_safe_draft(matches[0]) \
                 and (possible_id is None or matches[0].get("id") == possible_id):
