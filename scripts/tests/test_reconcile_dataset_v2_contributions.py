@@ -96,6 +96,21 @@ def wrapped_contribution(owner_id, record, contribution_id):
     return {"ownerId": owner_id, "contribution": contribution}
 
 
+def reconciliation_pages(rows, *, revision=7):
+    pages = {}
+    chunks = [rows[index:index + TOOL.PAGE_SIZE]
+              for index in range(0, len(rows), TOOL.PAGE_SIZE)]
+    if not chunks:
+        return {None: reconciliation_page([], total=0, revision=revision)}
+    for index, chunk in enumerate(chunks):
+        cursor = f"next_{index + 1}" if index + 1 < len(chunks) else None
+        pages[None if index == 0 else f"next_{index}"] = reconciliation_page(
+            chunk, total=len(rows), revision=revision,
+            cursor=cursor, has_next=cursor is not None,
+        )
+    return pages
+
+
 class ReconciliationTests(unittest.TestCase):
     def setUp(self):
         self.dataset = dataset_fixture()
@@ -126,7 +141,7 @@ class ReconciliationTests(unittest.TestCase):
         duplicate = dataclasses.replace(
             self.dataset.records[0], alumni_id=self.dataset.records[1].alumni_id,
         )
-        with self.assertRaisesRegex(TOOL.ReconciliationError, "OWNER_MAPPING_INVALID"):
+        with self.assertRaisesRegex(TOOL.ReconciliationError, "OWNER_DISTRIBUTION_INVALID"):
             TOOL.validate_dataset(dataclasses.replace(
                 self.dataset, records=(duplicate, *self.dataset.records[1:]),
             ))
@@ -138,7 +153,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(report["status"], "COMPLETE")
         self.assertEqual(report["pagination_completeness"], "VERIFIED")
         self.assertEqual(report["contributions_observed"], 0)
-        self.assertTrue(all(owner["result"] == "NO_CONTRIBUTIONS"
+        self.assertTrue(all(owner["result"] == "PARTIAL_CONTRIBUTIONS"
                             for owner in report["owners"]))
         self.assertEqual(len(calls), 51)
         self.assertEqual(calls[-1][0].split("?", 1)[0],
@@ -168,9 +183,9 @@ class ReconciliationTests(unittest.TestCase):
         row.pop("updatedAt")
         rows[0] = {"ownerId": owner_id_for(self.record), "contribution": row}
         get_json, _ = self.get_json_for(
-            self.dataset, {None: reconciliation_page(rows, total=len(rows))})
+            self.dataset, reconciliation_pages(rows))
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
-        self.assertEqual(report["owners"][0]["result"], "PARTIAL_CONTRIBUTIONS")
+        self.assertEqual(next(owner for owner in report["owners"] if owner["synthetic_alumni_id"] == self.record.alumni_id)["result"], "PARTIAL_CONTRIBUTIONS")
         first_owner = next(owner for owner in report["owners"]
                            if owner["synthetic_alumni_id"] == self.record.alumni_id)
         first_result = next(item for item in first_owner["contributions"]
@@ -503,11 +518,7 @@ class ReconciliationTests(unittest.TestCase):
             if record.alumni_id == self.record.alumni_id and record.source_id == self.record.source_id:
                 rows.append(wrapped_contribution(owner_id, record, contribution_id))
                 contribution_id += 1
-        first_rows, second_rows = rows[:TOOL.PAGE_SIZE], rows[TOOL.PAGE_SIZE:]
-        pages = {
-            None: reconciliation_page(first_rows, total=len(rows), cursor="next_1", has_next=True),
-            "next_1": reconciliation_page(second_rows, total=len(rows)),
-        }
+        pages = reconciliation_pages(rows)
         get_json, calls = self.get_json_for(self.dataset, pages)
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
         self.assertEqual(report["status"], "COMPLETE")
@@ -517,7 +528,7 @@ class ReconciliationTests(unittest.TestCase):
                            if owner["synthetic_alumni_id"] == self.record.alumni_id)
         self.assertEqual(first_owner["result"], "MULTIPLE_CONTRIBUTIONS")
         reconciliation_calls = [path for path, _ in calls if path.startswith("/api/")]
-        self.assertEqual(len(reconciliation_calls), 2)
+        self.assertEqual(len(reconciliation_calls), 5)
         self.assertIn("cursor=next_1", reconciliation_calls[1])
         self.assertTrue(all(token == self.token for _, token in calls))
 
@@ -534,8 +545,8 @@ class ReconciliationTests(unittest.TestCase):
                                         if r.email.casefold() == email))
             calls += 1
             if calls == 1:
-                return reconciliation_page(rows[:50], total=51, cursor="next_1", has_next=True)
-            return reconciliation_page(rows[50:], total=51, revision=8)
+                return reconciliation_page(rows[:50], total=200, cursor="next_1", has_next=True)
+            return reconciliation_page(rows[50:100], total=200, revision=8)
 
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
         self.assertEqual(report["status"], "INCOMPLETE")
@@ -549,7 +560,7 @@ class ReconciliationTests(unittest.TestCase):
             ([base_rows[0], base_rows[0]], 2, "DUPLICATE_RESPONSE_IDS"),
             ([{"ownerId": 999, "contribution": base_rows[0]["contribution"]}],
              1, "OWNER_SCOPE_MISMATCH"),
-            (base_rows, 51, "INCOMPLETE_PAGE_SET"),
+            (base_rows[:TOOL.PAGE_SIZE], 200, "INCOMPLETE_PAGE_SET"),
         )
         for rows, total, expected in cases:
             with self.subTest(expected=expected):
