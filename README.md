@@ -26,8 +26,6 @@ Students often struggle to find relevant alumni, discover career events, and mai
 
 ## Product overview
 
-![Mentorax / Alumni Connect platform overview](docs/images/mentorax-overview.jpg)
-
 *Conceptual overview of the student, alumni, and administrator roles and how they interact.*
 
 ## Key capabilities
@@ -175,6 +173,18 @@ Mentorax/
 ```
 
 *Exact filenames and folders may evolve as the project develops.*
+
+---
+
+## Documentation
+
+- [Project setup](#getting-started) and [architecture](#architecture)
+- [Backend setup](#3-run-the-backend) and [database migrations](alumni-connect/src/main/resources/DATABASE_MIGRATION.md)
+- [Flutter application guide](alumni_connect_mobile/README.md)
+- [Python service and evaluation guide](mentorax-ai/README.md)
+- [Local synthetic dataset provisioning](scripts/DATASET_V2_LOCAL_PROVISIONING.md)
+- [Phase 3 CI fixture reproducibility](scripts/evaluation/PHASE_3_CI_FIXTURE_REPRODUCIBILITY_REPORT.md)
+- [Historical reports archive index](docs/archive/README.md)
 
 ---
 
