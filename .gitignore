@@ -6,6 +6,10 @@
 /.maven-home/
 *.class
 
+# Generated test logs
+/flutter-test*.log
+/alumni-connect/experience_claim_test.log
+
 # =========================
 # Flutter
 # =========================
