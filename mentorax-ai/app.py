@@ -95,6 +95,35 @@ class RankingBatch(BaseModel):
     requests: List[RankingRequest] = Field(min_length=1, max_length=5)
 
 
+class KnowledgeCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    text: str = Field(min_length=1, max_length=1200)
+
+
+class KnowledgeRankingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=500)
+    candidates: List[KnowledgeCandidate] = Field(min_length=1, max_length=250)
+
+    @field_validator("query")
+    @classmethod
+    def query_is_not_blank(cls, query: str) -> str:
+        if not query.strip():
+            raise ValueError("query must contain non-whitespace characters")
+        return query.strip()
+
+    @field_validator("candidates")
+    @classmethod
+    def candidate_ids_are_unique(cls, candidates: List[KnowledgeCandidate]) -> List[KnowledgeCandidate]:
+        ids = [candidate.id for candidate in candidates]
+        if len(ids) != len(set(ids)):
+            raise ValueError("candidate IDs must be unique")
+        return candidates
+
+
 class RequestBodyLimitMiddleware:
     """Enforce the body limit for both declared and streamed request bodies."""
 
@@ -307,6 +336,22 @@ def rank(request: RankingRequest, strategy: str | None = None,
     """Authenticated HTTP endpoint for the in-process bounded ranker."""
     _require_ranking_auth(authorization)
     return rank_candidates(request, strategy)
+
+
+@app.post("/knowledge/rank")
+def rank_knowledge(request: KnowledgeRankingRequest,
+                    authorization: str | None = Header(default=None)):
+    """Request-scoped contribution similarity; no contribution embeddings are cached."""
+    _require_ranking_auth(authorization)
+    try:
+        ensure_semantic_model_ready()
+        scores = semantic_ranker.rank_uncached(
+            request.query, [candidate.text for candidate in request.candidates])
+    except SemanticEmbeddingError as error:
+        log.warning("Knowledge semantic ranking unavailable (%s)", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Semantic ranking unavailable") from None
+    return {"scores": {str(candidate.id): score
+                       for candidate, score in zip(request.candidates, scores)}}
 
 
 def _minimum_recommendation_score(strategy: str) -> float:

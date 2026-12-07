@@ -96,6 +96,21 @@ class SemanticRankerTests(unittest.TestCase):
         self.assertGreater(scores[0], scores[1])
         self.assertEqual(2, len(model.calls))  # one readiness probe plus one ranking call
 
+    def test_request_scoped_knowledge_embeddings_are_not_retained_in_profile_cache(self):
+        model = ControlledModel({
+            "job interview": [1.0, 0.0],
+            "technical interview preparation": [0.9, 0.1],
+            "garden design": [0.0, 1.0],
+        })
+        ranker = SentenceEmbeddingRanker(model_loader=lambda _name: model)
+        ranker.start_model_initialization().result(timeout=3)
+
+        scores = ranker.rank_uncached("job interview", ["technical interview preparation", "garden design"])
+
+        self.assertGreater(scores[0], scores[1])
+        self.assertEqual(0, ranker.cache_entries)
+        self.assertEqual(2, len(model.calls))  # readiness plus request-scoped ranking
+
     def test_weak_and_missing_profiles_score_below_strong_profile(self):
         model = ControlledModel({
             "How can I move into machine learning?": [1.0, 0.0],

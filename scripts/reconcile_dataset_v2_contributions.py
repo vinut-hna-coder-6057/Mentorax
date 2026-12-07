@@ -20,6 +20,7 @@ import re
 import socket
 import stat
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -38,6 +39,9 @@ MAX_RECONCILIATION_RECORDS = MAX_RECONCILIATION_PAGES * PAGE_SIZE
 MAX_ACCOUNT_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_ACCOUNT_JSON_NESTING = 128
 APPROVED_SOURCE_DIRECTORY = Path("C:/Users/vinut/Downloads")
+APPROVED_CONTRIBUTION_FILENAMES = {
+    "contributions.json", "contributions_v2_candidate.json",
+}
 JWT_PATTERN = re.compile(r"^[^\s.]+\.[^\s.]+\.[^\s.]+$")
 
 PROFILE_FIELDS = {
@@ -292,7 +296,7 @@ class _SelectiveJsonReader:
             return records
         while True:
             records.append(self._account_record(outer_fields, signup_fields, allowed_signup))
-            if len(records) > IMPORTER.EXPECTED_COUNT:
+            if len(records) > IMPORTER.EXPECTED_ACCOUNT_COUNT:
                 raise ReconciliationError("ACCOUNT_SOURCE_COUNT_MISMATCH")
             self._space()
             delimiter = self._take()
@@ -350,7 +354,7 @@ def load_reconciliation_account_records(account_path: Path, repository_root: Pat
             records = _SelectiveJsonReader(source).read_accounts(
                 outer_fields, signup_fields, account_tool.SUPPORTED_SIGNUP_FIELDS,
             )
-        if len(records) != IMPORTER.EXPECTED_COUNT:
+        if len(records) != IMPORTER.EXPECTED_ACCOUNT_COUNT:
             raise ReconciliationError("ACCOUNT_SOURCE_COUNT_MISMATCH")
         seen_ids = set()
         seen_emails = set()
@@ -395,7 +399,7 @@ def load_reconciliation_dataset_files(contribution_path: Path, account_path: Pat
     """Use the pinned importer validator with a password-free account projection."""
     try:
         contribution_path = _validated_source_path(
-            contribution_path, "contributions.json", repository_root,
+            contribution_path, APPROVED_CONTRIBUTION_FILENAMES, repository_root,
         )
         contribution_document = json.loads(contribution_path.read_text(encoding="utf-8"))
         account_records, account_tool = load_reconciliation_account_records(
@@ -414,19 +418,24 @@ def load_reconciliation_dataset_files(contribution_path: Path, account_path: Pat
         raise ReconciliationError("SOURCE_VALIDATION_FAILED") from None
 
 
-def _validated_source_path(path: Path, expected_name: str, repository_root: Path) -> Path:
+def _validated_source_path(path: Path, expected_name: str | set[str],
+                           repository_root: Path) -> Path:
     try:
         if not path.is_absolute() or ".." in path.parts:
             raise ReconciliationError("SOURCE_PATH_NOT_ALLOWED")
-        if os.path.normcase(path.name) != os.path.normcase(expected_name):
+        expected_names = {expected_name} if isinstance(expected_name, str) else expected_name
+        normalized_names = {os.path.normcase(name) for name in expected_names}
+        if os.path.normcase(path.name) not in normalized_names:
             raise ReconciliationError("SOURCE_PATH_NOT_ALLOWED")
         _reject_reparse_components(path)
         approved = APPROVED_SOURCE_DIRECTORY
         _reject_reparse_components(approved)
         resolved = path.resolve(strict=True)
         approved_resolved = approved.resolve(strict=True)
-        expected = approved_resolved / expected_name
-        if os.path.normcase(str(resolved)) != os.path.normcase(str(expected)):
+        expected_paths = {
+            os.path.normcase(str(approved_resolved / name)) for name in expected_names
+        }
+        if os.path.normcase(str(resolved)) not in expected_paths:
             raise ReconciliationError("SOURCE_PATH_NOT_ALLOWED")
         info = resolved.stat()
         if not stat.S_ISREG(info.st_mode):
@@ -491,19 +500,35 @@ IMPORTER = _load_importer_module()
 
 
 def validate_dataset(dataset) -> None:
-    """Recheck the pins and one-to-one owner mapping before any prompt or HTTP call."""
+    """Recheck the pins and four-to-one owner mapping before any prompt or HTTP call."""
     if (dataset.fingerprint != IMPORTER.EXPECTED_CONTRIBUTION_FINGERPRINT
             or dataset.account_fingerprint != IMPORTER.EXPECTED_ACCOUNT_FINGERPRINT):
         raise ReconciliationError("SOURCE_FINGERPRINT_MISMATCH")
-    if len(dataset.records) != IMPORTER.EXPECTED_COUNT:
+    if len(dataset.records) != IMPORTER.EXPECTED_CONTRIBUTION_COUNT:
         raise ReconciliationError("SOURCE_COUNT_MISMATCH")
-    source_ids = [record.source_id for record in dataset.records]
-    owner_ids = [record.alumni_id for record in dataset.records]
-    emails = [record.email.strip().casefold() for record in dataset.records]
-    if (any(not isinstance(value, str) or not value.strip() for value in source_ids + owner_ids + emails)
-            or len(set(source_ids)) != IMPORTER.EXPECTED_COUNT
-            or len(set(owner_ids)) != IMPORTER.EXPECTED_COUNT
-            or len(set(emails)) != IMPORTER.EXPECTED_COUNT):
+    source_ids = []
+    owner_counts: Counter[str] = Counter()
+    owner_email: dict[str, str] = {}
+    email_owner: dict[str, str] = {}
+    for record in dataset.records:
+        source_id = record.source_id
+        owner_id = record.alumni_id
+        if not all(isinstance(value, str) and value.strip()
+                   for value in (source_id, owner_id, record.email)):
+            raise ReconciliationError("OWNER_MAPPING_INVALID")
+        email = record.email.strip().casefold()
+        source_ids.append(source_id)
+        owner_counts[owner_id] += 1
+        if ((owner_id in owner_email and owner_email[owner_id] != email)
+                or (email in email_owner and email_owner[email] != owner_id)):
+            raise ReconciliationError("OWNER_MAPPING_INVALID")
+        owner_email[owner_id] = email
+        email_owner[email] = owner_id
+    if (len(source_ids) != IMPORTER.EXPECTED_CONTRIBUTION_COUNT
+            or len(set(source_ids)) != IMPORTER.EXPECTED_CONTRIBUTION_COUNT
+            or len(owner_counts) != IMPORTER.EXPECTED_ACCOUNT_COUNT
+            or len(email_owner) != IMPORTER.EXPECTED_ACCOUNT_COUNT
+            or any(count != IMPORTER.CONTRIBUTIONS_PER_OWNER for count in owner_counts.values())):
         raise ReconciliationError("OWNER_MAPPING_INVALID")
 
 
@@ -531,6 +556,7 @@ def _validation_only_summary(dataset=None, *, passed: bool = False) -> dict:
         "validation": "PASSED" if passed else "FAILED",
         "contribution_count": contribution_count,
         "unique_owner_mapping_count": owner_count,
+        "contributions_per_owner": IMPORTER.CONTRIBUTIONS_PER_OWNER,
         "structured_entry_count": entry_count,
         "contribution_fingerprint_match": bool(
             dataset is not None
@@ -675,14 +701,17 @@ def _validate_contribution(row: object) -> dict:
 
 def _resolve_owner_ids(dataset, token: str, get_json: Callable) -> dict[str, int]:
     by_email: dict[str, int] = {}
+    unique_records = {}
     for record in dataset.records:
+        unique_records.setdefault(record.alumni_id, record)
+    for record in unique_records.values():
         profile = get_json("/users/email/" + quote(record.email, safe=""), token)
         _validate_profile(profile, record.email)
         key = record.email.strip().casefold()
         if key in by_email or profile["id"] in by_email.values():
             raise ReconciliationError("OWNER_MAPPING_INVALID")
         by_email[key] = profile["id"]
-    if len(by_email) != IMPORTER.EXPECTED_COUNT:
+    if len(by_email) != IMPORTER.EXPECTED_ACCOUNT_COUNT:
         raise ReconciliationError("OWNER_MAPPING_INVALID")
     return by_email
 
@@ -756,10 +785,27 @@ def _list_reconciliation_contributions(owner_ids: list[int], token: str,
     raise ReconciliationError("PAGE_LIMIT_EXCEEDED")
 
 
-def _classify_row(record, row: dict) -> dict:
-    exact = IMPORTER.response_matches_request(row, record.request)
-    category_only = not exact and row.get("category") == record.request["category"]
-    if exact:
+def _classify_row(records, row: dict) -> dict:
+    if not isinstance(records, (list, tuple)):
+        records = [records]
+    matches = [record for record in records
+               if IMPORTER.response_matches_request(row, record.request)]
+    exact = len(matches) == 1
+    category_only = not matches and any(
+        row.get("category") == record.request["category"] for record in records
+    )
+    lifecycle_safe = (
+        row.get("status") == "DRAFT"
+        and row.get("publishedVersion") is None
+        and row.get("publishedAt") is None
+        and row.get("studentVisibilityConsent") is False
+        and row.get("aiRetrievalConsent") is False
+    )
+    if len(matches) > 1:
+        classification = "AMBIGUOUS_CONTENT_MATCH"
+    elif exact and not lifecycle_safe:
+        classification = "UNSAFE_LIFECYCLE_MATCH"
+    elif exact:
         classification = "CONTENT_MATCH"
     elif category_only:
         classification = "UNRESOLVED_CATEGORY_ONLY"
@@ -777,6 +823,8 @@ def _classify_row(record, row: dict) -> dict:
         "structured_entry_count": len(row["entries"]),
         "exact_payload_match": exact,
         "category_only_match": category_only,
+        "lifecycle_safe": lifecycle_safe,
+        "matched_source_contribution_id": matches[0].source_id if exact else None,
         "dataset_provenance": "NOT_VERIFIED",
         "classification": classification,
     }
@@ -794,7 +842,9 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     if not _valid_token(token):
         raise ReconciliationError("AUTHENTICATION_FAILED")
     base_report = {
-        "type": "summary", "owners_total": IMPORTER.EXPECTED_COUNT,
+        "type": "summary", "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
+        "expected_contributions_total": IMPORTER.EXPECTED_CONTRIBUTION_COUNT,
+        "expected_contributions_per_owner": IMPORTER.CONTRIBUTIONS_PER_OWNER,
         "source_fingerprint_verified": True, "http_methods": ["GET"],
         "informational_only": True, "import_authorized": False,
         "import_performed": False,
@@ -813,23 +863,36 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     grouped: dict[int, list[dict]] = {owner_id: [] for owner_id in owner_ids}
     for row in rows:
         grouped[row["ownerId"]].append(row)
-    owner_summaries = []
+    records_by_owner: dict[str, list] = {}
     for record in dataset.records:
+        records_by_owner.setdefault(record.alumni_id, []).append(record)
+    owner_summaries = []
+    for alumni_id, owner_records in records_by_owner.items():
+        record = owner_records[0]
         owner_id = owner_ids_by_email[record.email.strip().casefold()]
         owner_rows = grouped[owner_id]
-        summaries = [_classify_row(record, row) for row in owner_rows]
+        summaries = [_classify_row(owner_records, row) for row in owner_rows]
+        matched_sources = [
+            summary["matched_source_contribution_id"]
+            for summary in summaries if summary["matched_source_contribution_id"] is not None
+        ]
         if not owner_rows:
             result = "NO_CONTRIBUTIONS"
-        elif len(owner_rows) > 1:
-            result = "MULTIPLE_CONTRIBUTIONS"
-        elif summaries[0]["classification"] == "CONTENT_MATCH":
-            result = "CONTENT_MATCH"
+        elif any(summary["classification"] in {
+                "UNSAFE_LIFECYCLE_MATCH", "AMBIGUOUS_CONTENT_MATCH",
+        } for summary in summaries) or len(matched_sources) != len(set(matched_sources)):
+            result = "UNSAFE_OR_DUPLICATE"
+        elif (len(owner_rows) == IMPORTER.CONTRIBUTIONS_PER_OWNER
+              and len(matched_sources) == IMPORTER.CONTRIBUTIONS_PER_OWNER
+              and all(summary["classification"] == "CONTENT_MATCH" for summary in summaries)):
+            result = "ALL_CONTENT_MATCH"
         else:
             result = "UNRESOLVED"
         owner_summaries.append({
-            "source_contribution_id": record.source_id,
-            "synthetic_alumni_id": record.alumni_id,
+            "source_contribution_ids": [record.source_id for record in owner_records],
+            "synthetic_alumni_id": alumni_id,
             "result": result,
+            "expected_contribution_count": len(owner_records),
             "observed_contribution_count": len(owner_rows),
             "contributions": summaries,
             "api_response_validated": True,
@@ -839,7 +902,7 @@ def reconcile_dataset(dataset, token: str, get_json: Callable) -> dict:
     return {
         **base_report,
         "status": "COMPLETE",
-        "owners_api_responses_validated": IMPORTER.EXPECTED_COUNT,
+        "owners_api_responses_validated": IMPORTER.EXPECTED_ACCOUNT_COUNT,
         "pagination_completeness": "VERIFIED",
         "snapshot_consistency": "VERIFIED",
         "contributions_observed": len(rows),
@@ -987,7 +1050,7 @@ def run(argv: list[str] | None = None, *, dataset_loader: Callable | None = None
         token = collect_admin_token(provider)
     except KeyboardInterrupt:
         print(json.dumps({"status": "INCOMPLETE", "error": "INTERRUPTED",
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     except ReconciliationError as error:
@@ -998,14 +1061,14 @@ def run(argv: list[str] | None = None, *, dataset_loader: Callable | None = None
         }
         error_code = error.code if error.code in safe_codes else "TOKEN_INPUT_FAILED"
         print(json.dumps({"status": "INCOMPLETE", "error": error_code,
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     try:
         report = reconcile_dataset(dataset, token, reader)
     except KeyboardInterrupt:
         print(json.dumps({"status": "INCOMPLETE", "error": "INTERRUPTED",
-                          "owners_total": IMPORTER.EXPECTED_COUNT,
+                          "owners_total": IMPORTER.EXPECTED_ACCOUNT_COUNT,
                           "informational_only": True, "import_performed": False}), file=err)
         return 2
     finally:

@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -38,7 +39,7 @@ def dataset_fixture():
 
 def profile_for(record):
     return {
-        "id": record.index,
+        "id": (record.index - 1) // 4 + 1,
         "name": "Synthetic Person",
         "email": record.email,
         "role": "ALUMNI",
@@ -115,16 +116,18 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_pinned_fingerprints_and_all_fifty_unique_owners_are_required(self):
         TOOL.validate_dataset(self.dataset)
-        self.assertEqual(len(self.dataset.records), 50)
+        self.assertEqual(len(self.dataset.records), 200)
         self.assertEqual(len({record.alumni_id for record in self.dataset.records}), 50)
+        self.assertTrue(all(count == 4 for count in
+                            Counter(r.alumni_id for r in self.dataset.records).values()))
         with self.assertRaisesRegex(TOOL.ReconciliationError, "SOURCE_FINGERPRINT_MISMATCH"):
             TOOL.validate_dataset(dataclasses.replace(self.dataset, fingerprint="0" * 64))
         duplicate = dataclasses.replace(
-            self.dataset.records[0], alumni_id=self.dataset.records[1].alumni_id,
+            self.dataset.records[4], alumni_id=self.dataset.records[0].alumni_id,
         )
         with self.assertRaisesRegex(TOOL.ReconciliationError, "OWNER_MAPPING_INVALID"):
             TOOL.validate_dataset(dataclasses.replace(
-                self.dataset, records=(duplicate, *self.dataset.records[1:]),
+                self.dataset, records=(*self.dataset.records[:4], duplicate, *self.dataset.records[5:]),
             ))
 
     def test_empty_result_is_complete_only_with_snapshot_and_total_metadata(self):
@@ -147,7 +150,7 @@ class ReconciliationTests(unittest.TestCase):
             self.record, api_contribution(self.record, lifecycle="PUBLISHED"),
         )
         self.assertEqual(draft["classification"], "CONTENT_MATCH")
-        self.assertEqual(published["classification"], "CONTENT_MATCH")
+        self.assertEqual(published["classification"], "UNSAFE_LIFECYCLE_MATCH")
         self.assertEqual(draft["dataset_provenance"], "NOT_VERIFIED")
         self.assertEqual(published["dataset_provenance"], "NOT_VERIFIED")
         self.assertNotIn("title", draft)
@@ -157,12 +160,10 @@ class ReconciliationTests(unittest.TestCase):
         row = api_contribution(self.record, matching=False)
         summary = TOOL._classify_row(self.record, row)
         self.assertEqual(summary["classification"], "UNRESOLVED_CATEGORY_ONLY")
-        rows = [wrapped_contribution(i + 1, record, i + 1)
-                for i, record in enumerate(self.dataset.records)]
         # The reconciliation endpoint DTO excludes the general-purpose response timestamps.
         row.pop("createdAt")
         row.pop("updatedAt")
-        rows[0] = {"ownerId": 1, "contribution": row}
+        rows = [{"ownerId": 1, "contribution": row}]
         get_json, _ = self.get_json_for(
             self.dataset, {None: reconciliation_page(rows, total=len(rows))})
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
@@ -176,7 +177,7 @@ class ReconciliationTests(unittest.TestCase):
         get_json, _ = self.get_json_for(
             self.dataset, {None: reconciliation_page(rows, total=len(rows))})
         result = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
-        self.assertEqual(result["owners"][0]["result"], "MULTIPLE_CONTRIBUTIONS")
+        self.assertEqual(result["owners"][0]["result"], "UNSAFE_OR_DUPLICATE")
         self.assertEqual(result["owners"][0]["observed_contribution_count"], 2)
 
     def test_auth_http_network_and_schema_failures_are_not_absence(self):
@@ -275,8 +276,9 @@ class ReconciliationTests(unittest.TestCase):
         report = json.loads(output)
         self.assertEqual(code, 0, errors)
         self.assertEqual(report["validation"], "PASSED")
-        self.assertEqual(report["contribution_count"], 50)
+        self.assertEqual(report["contribution_count"], 200)
         self.assertEqual(report["unique_owner_mapping_count"], 50)
+        self.assertEqual(report["contributions_per_owner"], 4)
         self.assertEqual(report["structured_entry_count"], sum(
             len(record.request["entries"]) for record in self.dataset.records
         ))
@@ -295,9 +297,10 @@ class ReconciliationTests(unittest.TestCase):
             (dataclasses.replace(self.dataset, account_fingerprint="0" * 64), True, False),
             (dataclasses.replace(
                 self.dataset,
-                records=(dataclasses.replace(self.dataset.records[0],
-                                             alumni_id=self.dataset.records[1].alumni_id),
-                         *self.dataset.records[1:]),
+                records=(*self.dataset.records[:4],
+                         dataclasses.replace(self.dataset.records[4],
+                                             alumni_id=self.dataset.records[0].alumni_id),
+                         *self.dataset.records[5:]),
             ), True, True),
         )
         for invalid_dataset, contribution_pin, account_pin in cases:
@@ -421,8 +424,10 @@ class ReconciliationTests(unittest.TestCase):
             approved.mkdir()
             contribution = approved / "contributions.json"
             account = approved / "accounts_test_only.json"
+            candidate = approved / "contributions_v2_candidate.json"
             contribution.write_text("{}", encoding="utf-8")
             account.write_text("{}", encoding="utf-8")
+            candidate.write_text("{}", encoding="utf-8")
             with mock.patch.object(TOOL, "APPROVED_SOURCE_DIRECTORY", approved):
                 self.assertEqual(
                     TOOL._validated_source_path(contribution.absolute(), "contributions.json", root),
@@ -431,6 +436,11 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual(
                     TOOL._validated_source_path(account.absolute(), "accounts_test_only.json", root),
                     account.resolve(),
+                )
+                self.assertEqual(
+                    TOOL._validated_source_path(candidate.absolute(),
+                                                TOOL.APPROVED_CONTRIBUTION_FILENAMES, root),
+                    candidate.resolve(),
                 )
                 with self.assertRaisesRegex(TOOL.ReconciliationError, "SOURCE_PATH_NOT_ALLOWED"):
                     TOOL._validated_source_path(Path("contributions.json"), "contributions.json", root)
@@ -485,32 +495,31 @@ class ReconciliationTests(unittest.TestCase):
                     TOOL._validated_source_path(contribution, "contributions.json", root)
 
     def test_multi_page_snapshot_reconciles_once_with_one_admin_token(self):
-        rows = []
-        contribution_id = 1
-        for owner_id, record in enumerate(self.dataset.records, start=1):
-            rows.append(wrapped_contribution(owner_id, record, contribution_id))
-            contribution_id += 1
-            if owner_id == 1:
-                rows.append(wrapped_contribution(owner_id, record, contribution_id))
-                contribution_id += 1
-        first_rows, second_rows = rows[:TOOL.PAGE_SIZE], rows[TOOL.PAGE_SIZE:]
-        pages = {
-            None: reconciliation_page(first_rows, total=len(rows), cursor="next_1", has_next=True),
-            "next_1": reconciliation_page(second_rows, total=len(rows)),
-        }
+        rows = [wrapped_contribution(profile_for(record)["id"], record, index + 1)
+                for index, record in enumerate(self.dataset.records)]
+        pages = {}
+        cursor = None
+        for offset in range(0, len(rows), TOOL.PAGE_SIZE):
+            page_rows = rows[offset:offset + TOOL.PAGE_SIZE]
+            has_next = offset + TOOL.PAGE_SIZE < len(rows)
+            next_cursor = f"next_{offset // TOOL.PAGE_SIZE + 1}" if has_next else None
+            pages[cursor] = reconciliation_page(
+                page_rows, total=len(rows), cursor=next_cursor, has_next=has_next,
+            )
+            cursor = next_cursor
         get_json, calls = self.get_json_for(self.dataset, pages)
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
         self.assertEqual(report["status"], "COMPLETE")
         self.assertEqual(report["snapshot_consistency"], "VERIFIED")
-        self.assertEqual(report["contributions_observed"], 51)
-        self.assertEqual(report["owners"][0]["result"], "MULTIPLE_CONTRIBUTIONS")
+        self.assertEqual(report["contributions_observed"], 200)
+        self.assertEqual(report["owners"][0]["result"], "ALL_CONTENT_MATCH")
         reconciliation_calls = [path for path, _ in calls if path.startswith("/api/")]
-        self.assertEqual(len(reconciliation_calls), 2)
+        self.assertEqual(len(reconciliation_calls), 4)
         self.assertIn("cursor=next_1", reconciliation_calls[1])
         self.assertTrue(all(token == self.token for _, token in calls))
 
     def test_pagination_snapshot_or_totals_change_is_incomplete(self):
-        rows = [wrapped_contribution(i + 1, record, i + 1)
+        rows = [wrapped_contribution(profile_for(record)["id"], record, i + 1)
                 for i, record in enumerate(self.dataset.records)]
         calls = 0
 
@@ -522,8 +531,8 @@ class ReconciliationTests(unittest.TestCase):
                                         if r.email.casefold() == email))
             calls += 1
             if calls == 1:
-                return reconciliation_page(rows[:50], total=51, cursor="next_1", has_next=True)
-            return reconciliation_page(rows[50:], total=51, revision=8)
+                return reconciliation_page(rows[:50], total=200, cursor="next_1", has_next=True)
+            return reconciliation_page(rows[50:100], total=200, revision=8)
 
         report = TOOL.reconcile_dataset(self.dataset, self.token, get_json)
         self.assertEqual(report["status"], "INCOMPLETE")
@@ -531,13 +540,13 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(report["pagination_completeness"], "UNVERIFIED")
 
     def test_duplicate_ids_owner_mismatch_and_missing_totals_are_incomplete(self):
-        base_rows = [wrapped_contribution(i + 1, record, i + 1)
+        base_rows = [wrapped_contribution(profile_for(record)["id"], record, i + 1)
                      for i, record in enumerate(self.dataset.records)]
         cases = (
             ([base_rows[0], base_rows[0]], 2, "DUPLICATE_RESPONSE_IDS"),
             ([{"ownerId": 999, "contribution": base_rows[0]["contribution"]}],
              1, "OWNER_SCOPE_MISMATCH"),
-            (base_rows, 51, "INCOMPLETE_PAGE_SET"),
+            (base_rows[:50], 51, "INCOMPLETE_PAGE_SET"),
         )
         for rows, total, expected in cases:
             with self.subTest(expected=expected):

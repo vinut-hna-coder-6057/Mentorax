@@ -70,8 +70,17 @@ public class GroundedKnowledgeAnswerService {
     /** Conversation calls pass false because their context contains private message history. */
     public KnowledgeAnswerResponse answer(String question, boolean allowSharedCache) {
         QuestionIntentClassifier.Classification intent = intentClassifier.classify(question);
-        if (intent.intent() == com.alumni.alumni_connect.dto.QuestionIntent.ALUMNI_QUESTION)
+        if (intent.intent() == com.alumni.alumni_connect.dto.QuestionIntent.ALUMNI_QUESTION) {
+            metric("requests", "bypass", 1);
             return humanFallback(question);
+        }
+        List<String> requirementQueries = GroundedAnswerValidation.retrievalQueries(question);
+        if (requirementQueries.isEmpty()) {
+            metric("requests", "bypass", 1);
+            if (GroundedAnswerValidation.hasIncompletePlanWithRecognizedRequirements(question))
+                return insufficient(question, "QUESTION_PLAN_UNRESOLVED");
+            return generalGuidanceOrInsufficient(question, intent.intent());
+        }
         KnowledgeAnswerCachePolicy.Decision decision = null;
         if (allowSharedCache && cachePolicy != null) {
             try { decision = cachePolicy.decide(question); }
@@ -81,22 +90,29 @@ public class GroundedKnowledgeAnswerService {
             metric("requests", "bypass", 1);
         }
         long retrievalStarted = System.nanoTime();
-        KnowledgeRetrievalResponse found;
+        List<KnowledgeRetrievalResponse.Source> sources;
         try {
-            found = retrieval.retrieve(question, null, 0, 5);
+            sources = retrieveForRequirements(requirementQueries);
         } finally {
             log.info("Knowledge Companion retrieval timing duration_ms={}",
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - retrievalStarted));
         }
-        List<KnowledgeRetrievalResponse.Source> sources = found.sources().stream()
-                .filter(source -> source.relevance() >= minimumEvidenceRelevance).toList();
         if (sources.isEmpty()) {
             if (decision != null && decision.eligible()) metric("requests", "bypass", 1);
             return generalGuidanceOrInsufficient(question, intent.intent());
         }
+        GroundedAnswerValidation.SufficiencyResult evidenceCheck =
+                GroundedAnswerValidation.assessEvidence(question, sources);
+        if (evidenceCheck.status() == GroundedAnswerValidation.SufficiencyStatus.CONFLICTING)
+            return conflicting(question, evidenceCheck.reason(), evidenceCheck.supportingSources());
+        if (evidenceCheck.status() != GroundedAnswerValidation.SufficiencyStatus.GROUNDED)
+            return insufficient(question, mode(), evidenceCheck);
+        sources = evidenceCheck.supportingSources();
         boolean conflict = materiallyConflicts(sources);
-        if (!allowSharedCache || decision == null || !decision.eligible() || !cacheEnabled || cache == null || conflict) {
-            if (conflict && decision != null && decision.eligible()) metric("requests", "bypass", 1);
+        if (conflict)
+            return conflicting(question,
+                    "Eligible alumni reports disagree on a detail for the same company and role.", sources);
+        if (!allowSharedCache || decision == null || !decision.eligible() || !cacheEnabled || cache == null) {
             return generate(question, sources);
         }
         metric("requests", "eligible", 1);
@@ -113,14 +129,14 @@ public class GroundedKnowledgeAnswerService {
         }
 
         KnowledgeAnswerResponse hit;
-        try { hit = validatedHit(key, sources, decision); }
+        try { hit = validatedHit(question, key, sources, decision); }
         catch (RuntimeException failure) {
             metric("requests", "error", 1);
             log.warn("Shared knowledge answer cache lookup failed (errorType={})",
                     failure.getClass().getSimpleName());
             return generate(question, sources);
         }
-        if (hit != null) return hit;
+        if (hit != null) return validateCachedAnswer(question, hit);
         String lockToken = UUID.randomUUID().toString();
         boolean acquired;
         try {
@@ -134,8 +150,8 @@ public class GroundedKnowledgeAnswerService {
             while (System.nanoTime() < deadline) {
                 try {
                     Thread.sleep(75);
-                    hit = validatedHit(key, sources, decision);
-                    if (hit != null) return hit;
+                    hit = validatedHit(question, key, sources, decision);
+                    if (hit != null) return validateCachedAnswer(question, hit);
                     if (cache.tryAcquire(key, lockToken, leaseDuration())) {
                         acquired = true;
                         break;
@@ -157,8 +173,8 @@ public class GroundedKnowledgeAnswerService {
         }
         try {
             try {
-                hit = validatedHit(key, sources, decision);
-                if (hit != null) return hit;
+                hit = validatedHit(question, key, sources, decision);
+                if (hit != null) return validateCachedAnswer(question, hit);
             } catch (RuntimeException failure) {
                 metric("requests", "error", 1);
                 log.warn("Shared knowledge answer cache lookup failed (errorType={})",
@@ -168,7 +184,7 @@ public class GroundedKnowledgeAnswerService {
             metric("requests", "miss", 1);
             KnowledgeAnswerResponse generated = generate(question, sources);
             try {
-                if (cacheable(generated)) {
+                if (cacheable(question, generated)) {
                 List<KnowledgeContributionService.ContributionVersionRef> refs = sources.stream()
                         .map(source -> new KnowledgeContributionService.ContributionVersionRef(
                                 source.contributionId(), source.version())).toList();
@@ -200,7 +216,7 @@ public class GroundedKnowledgeAnswerService {
         }
     }
 
-    private KnowledgeAnswerResponse validatedHit(String key, List<KnowledgeRetrievalResponse.Source> sources,
+    private KnowledgeAnswerResponse validatedHit(String question, String key, List<KnowledgeRetrievalResponse.Source> sources,
                                                   KnowledgeAnswerCachePolicy.Decision decision) {
         long started = System.nanoTime();
         try {
@@ -226,6 +242,13 @@ public class GroundedKnowledgeAnswerService {
                 || !currentModel.equals(cached.modelId())) {
             cache.invalidate(key, "malformed_entry");
             metric("invalidations", "malformed_entry", 1);
+            return null;
+        }
+        GroundedAnswerValidation.SufficiencyResult cacheValidation =
+                GroundedAnswerValidation.validateAnswer(question, cached.answer(), sources);
+        if (cacheValidation.status() != GroundedAnswerValidation.SufficiencyStatus.GROUNDED) {
+            cache.invalidate(key, "insufficient_evidence");
+            metric("invalidations", "insufficient_evidence", 1);
             return null;
         }
         List<KnowledgeContributionService.ContributionVersionRef> refs = cached.sources().stream()
@@ -263,6 +286,7 @@ public class GroundedKnowledgeAnswerService {
         for (int attempt = 0; attempt < 2 && !sources.isEmpty(); attempt++) {
             boolean conflict = materiallyConflicts(sources);
             String answer;
+            boolean fallbackUsed = configured == null || !configured.isConfigured();
             if (configured == null || !configured.isConfigured()) {
                 answer = fallback.generate(question, sources, conflict);
                 answerMode = configured == null
@@ -280,6 +304,7 @@ public class GroundedKnowledgeAnswerService {
                     log.warn("Grounded answer provider unavailable; falling back (provider={}, errorType={})",
                             configured.id(), failure.getClass().getSimpleName());
                     metric("fallback_generations", "deterministic", 1);
+                    fallbackUsed = true;
                     answer = fallback.generate(question, sources, conflict);
                     answerMode = "DETERMINISTIC_PROVIDER_FALLBACK";
                 }
@@ -291,10 +316,36 @@ public class GroundedKnowledgeAnswerService {
             List<KnowledgeRetrievalResponse.Source> fresh = sources.stream()
                     .filter(source -> currentlyEligible.contains(source.contributionId() + ":" + source.version())).toList();
             if (fresh.size() == sources.size()) {
-                String reason = conflict ? "Eligible alumni reports disagree on a detail for the same company and role." : null;
+                GroundedAnswerValidation.SufficiencyResult validation =
+                        GroundedAnswerValidation.validateAnswer(question, answer, sources);
+                if (validation.status() == GroundedAnswerValidation.SufficiencyStatus.GROUNDED) {
+                    recordLatency("generation", started);
+                    return new KnowledgeAnswerResponse(answer, "ALUMNI_REPORTED_EVIDENCE",
+                            answerMode, null, sources, List.of());
+                }
+                if (validation.status() == GroundedAnswerValidation.SufficiencyStatus.CONFLICTING) {
+                    recordLatency("generation", started);
+                    return conflicting(question, validation.reason(), validation.supportingSources());
+                }
+                if (!fallbackUsed) {
+                    metric("fallback_generations", "deterministic", 1);
+                    String deterministicAnswer = fallback.generate(question, sources, conflict);
+                    GroundedAnswerValidation.SufficiencyResult fallbackValidation =
+                            GroundedAnswerValidation.validateAnswer(question, deterministicAnswer, sources);
+                    if (fallbackValidation.status() == GroundedAnswerValidation.SufficiencyStatus.GROUNDED) {
+                        recordLatency("generation", started);
+                        return new KnowledgeAnswerResponse(deterministicAnswer, "ALUMNI_REPORTED_EVIDENCE",
+                                "DETERMINISTIC_PROVIDER_FALLBACK", null, sources, List.of());
+                    }
+                    if (fallbackValidation.status() == GroundedAnswerValidation.SufficiencyStatus.CONFLICTING) {
+                        recordLatency("generation", started);
+                        return conflicting(question, fallbackValidation.reason(),
+                                fallbackValidation.supportingSources());
+                    }
+                    validation = fallbackValidation;
+                }
                 recordLatency("generation", started);
-                return new KnowledgeAnswerResponse(answer, conflict ? "CONFLICTING_REPORTS" : "ALUMNI_REPORTED_EVIDENCE",
-                        answerMode, reason, sources, conflict ? mentors(question) : List.of());
+                return insufficient(question, answerMode, validation);
             }
             sources = fresh;
             answerMode = "DETERMINISTIC_PROVIDER_FALLBACK";
@@ -303,8 +354,60 @@ public class GroundedKnowledgeAnswerService {
         return insufficient(question, "DETERMINISTIC_PROVIDER_FALLBACK");
     }
 
-    private boolean cacheable(KnowledgeAnswerResponse answer) {
-        return answer != null && "ALUMNI_REPORTED_EVIDENCE".equals(answer.evidenceStatus())
+    private List<KnowledgeRetrievalResponse.Source> retrieveForRequirements(List<String> queries) {
+        java.util.LinkedHashMap<String, KnowledgeRetrievalResponse.Source> sources = new java.util.LinkedHashMap<>();
+        for (String query : queries) {
+            KnowledgeRetrievalResponse retrieved = retrieval.retrieve(query, null, 0, 5);
+            for (KnowledgeRetrievalResponse.Source source : retrieved.sources()) {
+                if (source.relevance() < minimumEvidenceRelevance) continue;
+                String key = source.contributionId() + ":" + source.version();
+                KnowledgeRetrievalResponse.Source existing = sources.get(key);
+                sources.put(key, existing == null ? source : mergeSourceExcerpts(existing, source));
+            }
+        }
+        return List.copyOf(sources.values());
+    }
+
+    private static KnowledgeRetrievalResponse.Source mergeSourceExcerpts(
+            KnowledgeRetrievalResponse.Source first, KnowledgeRetrievalResponse.Source second) {
+        if (!first.category().equals(second.category()) || !first.title().equals(second.title())
+                || !first.companyName().equals(second.companyName()) || !first.jobRole().equals(second.jobRole())
+                || !first.attribution().equals(second.attribution()))
+            throw new IllegalStateException("A contribution version returned inconsistent retrieval metadata");
+        java.util.LinkedHashSet<String> excerpts = new java.util.LinkedHashSet<>();
+        excerpts.add(first.excerpt());
+        excerpts.add(second.excerpt());
+        java.util.LinkedHashSet<String> fields = new java.util.LinkedHashSet<>(first.matchedFields());
+        fields.addAll(second.matchedFields());
+        return new KnowledgeRetrievalResponse.Source(first.contributionId(), first.version(),
+                first.category(), first.title(), String.join(" ", excerpts),
+                Math.max(first.relevance(), second.relevance()), List.copyOf(fields),
+                first.attribution(), first.companyName(), first.jobRole());
+    }
+
+    private KnowledgeAnswerResponse validateCachedAnswer(String question, KnowledgeAnswerResponse cached) {
+        GroundedAnswerValidation.SufficiencyResult validation = GroundedAnswerValidation.validateAnswer(
+                question, cached.answer(), cached.sources());
+        if (validation.status() == GroundedAnswerValidation.SufficiencyStatus.GROUNDED) return cached;
+        if (validation.status() == GroundedAnswerValidation.SufficiencyStatus.CONFLICTING)
+            return conflicting(question, validation.reason(), validation.supportingSources());
+        return insufficient(question, cached.answerMode(), validation);
+    }
+
+    private KnowledgeAnswerResponse conflicting(String question, String reason,
+            List<KnowledgeRetrievalResponse.Source> sources) {
+        return new KnowledgeAnswerResponse(
+                "Eligible alumni reports disagree about a requested detail, so I cannot select one as definitive.",
+                "CONFLICTING_REPORTS", "EVIDENCE_VALIDATION_CONFLICT", reason,
+                sources, mentors(question));
+    }
+
+    private boolean cacheable(String question, KnowledgeAnswerResponse answer) {
+        if (answer == null || !"ALUMNI_REPORTED_EVIDENCE".equals(answer.evidenceStatus()))
+            return false;
+        GroundedAnswerValidation.SufficiencyResult validation =
+                GroundedAnswerValidation.validateAnswer(question, answer.answer(), answer.sources());
+        return validation.status() == GroundedAnswerValidation.SufficiencyStatus.GROUNDED
                 && answer.answer() != null && !answer.answer().isBlank() && answer.answer().length() <= 8000
                 && answer.sources() != null && !answer.sources().isEmpty()
                 && (answer.mentors() == null || answer.mentors().isEmpty())
@@ -427,6 +530,16 @@ public class GroundedKnowledgeAnswerService {
         return new KnowledgeAnswerResponse(
                 "I don't have enough eligible alumni knowledge to answer that reliably. No alumni-reported facts were found for this question.",
                 "INSUFFICIENT_EVIDENCE", answerMode, reason, List.of(), relevantMentors);
+    }
+
+    private KnowledgeAnswerResponse insufficient(String question, String answerMode,
+            GroundedAnswerValidation.SufficiencyResult validation) {
+        boolean partial = validation.status() == GroundedAnswerValidation.SufficiencyStatus.PARTIALLY_SUPPORTED;
+        String answer = partial
+                ? "I don't have enough eligible alumni knowledge to answer the whole question. The available evidence supports only part of it, so I can't safely complete the answer."
+                : "I don't have enough eligible alumni knowledge to answer that reliably. No alumni-reported facts were found for this question.";
+        return new KnowledgeAnswerResponse(answer, "INSUFFICIENT_EVIDENCE", answerMode,
+                validation.reason(), List.of(), mentors(question));
     }
 
     private KnowledgeAnswerResponse humanFallback(String question) {

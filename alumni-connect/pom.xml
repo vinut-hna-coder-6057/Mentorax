@@ -93,6 +93,13 @@
             <artifactId>flyway-mysql</artifactId>
         </dependency>
 
+        <!-- Flyway TiDB database detection and support -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-tidb</artifactId>
+            <version>10.11.0</version>
+        </dependency>
+
 
         <!-- ==================== SECURITY ==================== -->
 

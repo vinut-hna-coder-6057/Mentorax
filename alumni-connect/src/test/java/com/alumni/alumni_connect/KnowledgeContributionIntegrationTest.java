@@ -130,7 +130,14 @@ class KnowledgeContributionIntegrationTest {
         mvc.perform(post("/api/knowledge/companion/answer").header("Authorization", bearer(student))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"question\":\"bounded example project Java\"}"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.answerMode").value("DETERMINISTIC_GROUNDED"))
+                .andExpect(status().isOk())
+                // A keyword fragment does not explicitly request a supported project fact.
+                .andExpect(jsonPath("$.evidenceStatus").value("INSUFFICIENT_EVIDENCE"))
+                .andExpect(jsonPath("$.sources", org.hamcrest.Matchers.hasSize(0)));
+        mvc.perform(post("/api/knowledge/companion/answer").header("Authorization", bearer(student))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"Is Java part of the bounded example project?\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.evidenceStatus").value("ALUMNI_REPORTED_EVIDENCE"))
                 .andExpect(jsonPath("$.sources[0].contributionId").value(id))
                 .andExpect(jsonPath("$.mentors", org.hamcrest.Matchers.hasSize(0)))
                 .andExpect(jsonPath("$.answer").value(org.hamcrest.Matchers.containsString("Alumni-reported")));
@@ -649,7 +656,15 @@ class KnowledgeContributionIntegrationTest {
                             .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
                             .content("{\"content\":\"backend internship Java preparation\"}"))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$[1].sources[0].contributionId").value(contributionId));
+                    // This fragment names no requested fact and the source has no preparation advice.
+                    .andExpect(jsonPath("$[1].evidenceStatus").value("INSUFFICIENT_EVIDENCE"))
+                    .andExpect(jsonPath("$[1].sources", org.hamcrest.Matchers.hasSize(0)));
+            mvc.perform(post("/api/knowledge/companion/conversations/{id}/messages", conversationId)
+                            .header("Authorization", bearer(student)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"content\":\"Is Java part of the bounded example project?\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[3].evidenceStatus").value("ALUMNI_REPORTED_EVIDENCE"))
+                    .andExpect(jsonPath("$[3].sources[0].contributionId").value(contributionId));
             Object[] providerTiming = assertTimingLog(timingLogs, GroundedKnowledgeAnswerService.class, 2)
                     .getArgumentArray();
             org.junit.jupiter.api.Assertions.assertEquals("deterministic", providerTiming[0]);
@@ -674,9 +689,9 @@ class KnowledgeContributionIntegrationTest {
                 .andExpect(jsonPath("$.items[0].sources[0].title").doesNotExist());
         mvc.perform(get("/api/knowledge/companion/conversations/{id}/messages", conversationId)
                         .header("Authorization", bearer(student)))
-                .andExpect(status().isOk()).andExpect(jsonPath("$[1].evidenceStatus").value("SOURCE_REVOKED"))
-                .andExpect(jsonPath("$[1].content").value(org.hamcrest.Matchers.containsString("no longer available")))
-                .andExpect(jsonPath("$[1].sources[0].title").doesNotExist());
+                .andExpect(status().isOk()).andExpect(jsonPath("$[3].evidenceStatus").value("SOURCE_REVOKED"))
+                .andExpect(jsonPath("$[3].content").value(org.hamcrest.Matchers.containsString("no longer available")))
+                .andExpect(jsonPath("$[3].sources[0].title").doesNotExist());
 
         jdbc.update("UPDATE knowledge_contributions SET reminder_due_at=?,last_reminder_sent_at=NULL WHERE id=?",
                 java.time.LocalDateTime.now().minusDays(1), contributionId);
