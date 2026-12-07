@@ -23,7 +23,10 @@ ACCOUNT_TOOL = TOOL._load_account_tool(ROOT)
 def fixture_documents():
     accounts = []
     contributions = []
-    categories = sorted(TOOL.CATEGORIES)
+    categories = (
+        "INTERVIEW_EXPERIENCE", "PREPARATION_STRATEGY",
+        "PROJECT_EXPERIENCE", "CAREER_JOURNEY",
+    )
     for index in range(1, 51):
         identity = f"SYN_ALUMNI_{index:03d}"
         email = f"alumni{index:03d}@example.com"
@@ -43,22 +46,25 @@ def fixture_documents():
                 "password": f"NEVER-PRINT-SOURCE-PASSWORD-{index}",
             },
         })
-        contributions.append({
-            "synthetic_contribution_id": f"SYN_CONTRIB_{index:03d}",
-            "synthetic_alumni_id": identity,
-            "is_synthetic": True,
-            "intended_lifecycle": ["create draft; do not publish in importer"],
-            "dataset_note": "Synthetic test record",
-            "request": {
-                "category": categories[(index - 1) % len(categories)],
-                "title": f"Synthetic contribution {index}",
-                "narrative": f"Synthetic narrative {index}.",
-                "companyName": "Example Co",
-                "jobRole": "Engineer",
-                "experienceYear": 2024,
-                "entries": [{"type": "TECHNOLOGY", "position": 0, "value": "Java"}],
-            },
-        })
+        for contribution_index, category in enumerate(categories):
+            contributions.append({
+                "synthetic_contribution_id": f"SYN_CONTRIB_{index:03d}_{contribution_index}",
+                "synthetic_alumni_id": identity,
+                "is_synthetic": True,
+                "intended_lifecycle": ["create unpublished draft only; never publish during import"],
+                "student_visibility_consent": False,
+                "ai_retrieval_consent": False,
+                "dataset_note": "Synthetic testing data; not a verified biography.",
+                "request": {
+                    "category": category,
+                    "title": f"Synthetic contribution {index}/{contribution_index}",
+                    "narrative": f"Synthetic narrative {index}/{contribution_index}; not a verified event.",
+                    "companyName": "Example Product Co",
+                    "jobRole": "Software Engineer",
+                    "experienceYear": 2024,
+                    "entries": [{"type": "TECHNOLOGY", "position": 0, "value": "Java"}],
+                },
+            })
     account_document = {"accounts": accounts}
     contribution_document = {
         "dataset_version": TOOL.EXPECTED_DATASET_VERSION,
@@ -103,13 +109,13 @@ def api_contribution(record, contribution_id):
 
 
 class DatasetValidationTests(unittest.TestCase):
-    def test_all_fifty_records_validate_offline_without_network(self):
+    def test_all_200_records_validate_offline_without_network(self):
         contribution_document, account_document, dataset = validated_fixture()
         with mock.patch.object(TOOL, "http_request") as request:
-            self.assertEqual(len(dataset.records), 50)
-            self.assertEqual(len({r.source_id for r in dataset.records}), 50)
+            self.assertEqual(len(dataset.records), 200)
+            self.assertEqual(len({r.source_id for r in dataset.records}), 200)
             self.assertEqual(len({r.alumni_id for r in dataset.records}), 50)
-            self.assertEqual(sum(len(r.request["entries"]) for r in dataset.records), 50)
+            self.assertEqual(sum(len(r.request["entries"]) for r in dataset.records), 200)
             self.assertEqual(request.call_count, 0)
 
     def test_source_fingerprint_mismatch_is_rejected(self):
@@ -142,9 +148,9 @@ class DatasetValidationTests(unittest.TestCase):
 
     def test_duplicate_alumni_mappings_are_rejected(self):
         contribution_document, account_document = fixture_documents()
-        contribution_document["contributions"][1]["synthetic_alumni_id"] = \
+        contribution_document["contributions"][4]["synthetic_alumni_id"] = \
             contribution_document["contributions"][0]["synthetic_alumni_id"]
-        with self.assertRaisesRegex(TOOL.ImporterError, "duplicate alumni mappings"):
+        with self.assertRaisesRegex(TOOL.ImporterError, "more than four"):
             TOOL.validate_documents(contribution_document, account_document["accounts"],
                                     expected_contribution_fingerprint=TOOL.contribution_fingerprint(contribution_document),
                                     expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
@@ -170,6 +176,26 @@ class DatasetValidationTests(unittest.TestCase):
                                     expected_contribution_fingerprint=TOOL.contribution_fingerprint(contribution_document),
                                     expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
                                     account_tool=ACCOUNT_TOOL)
+
+    def test_dataset_rejects_non_draft_consent_and_inconsistent_owner_persona(self):
+        contribution_document, account_document = fixture_documents()
+        contribution_document["contributions"][0]["student_visibility_consent"] = True
+        with self.assertRaisesRegex(TOOL.ImporterError, "draft-only"):
+            TOOL.validate_documents(
+                contribution_document, account_document["accounts"],
+                expected_contribution_fingerprint=TOOL.contribution_fingerprint(contribution_document),
+                expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
+                account_tool=ACCOUNT_TOOL,
+            )
+        contribution_document, account_document = fixture_documents()
+        contribution_document["contributions"][1]["request"]["companyName"] = "Other Product Co"
+        with self.assertRaisesRegex(TOOL.ImporterError, "changes its owner's"):
+            TOOL.validate_documents(
+                contribution_document, account_document["accounts"],
+                expected_contribution_fingerprint=TOOL.contribution_fingerprint(contribution_document),
+                expected_account_fingerprint=ACCOUNT_TOOL.dataset_fingerprint(account_document["accounts"]),
+                account_tool=ACCOUNT_TOOL,
+            )
 
     def test_create_payload_is_exact_request_without_metadata_or_lifecycle_fields(self):
         _, _, dataset = validated_fixture()
@@ -221,7 +247,7 @@ class DatasetValidationTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 result = TOOL.run(["--dry-run"])
         self.assertEqual(result, 0)
-        self.assertIn("Contribution records validated: 50/50", output.getvalue())
+        self.assertIn("Contribution records validated: 200/200", output.getvalue())
         self.assertIn("HTTP requests=0; database writes=0", output.getvalue())
         self.assertNotIn("NEVER-PRINT-SOURCE-PASSWORD", output.getvalue())
         self.assertEqual(request.call_count, 0)
@@ -1074,15 +1100,51 @@ class ReconciliationTests(unittest.TestCase):
                                                TOOL.state_index(state)[record.source_id])[0], "SKIP_CONFIRMED")
         self.assertEqual(TOOL.reconcile_record(dataset.records[1], [], None)[0], "CREATE")
 
+    def test_owner_reconciliation_matches_four_records_and_partial_state_safely(self):
+        _, _, dataset = validated_fixture()
+        records = list(dataset.records[:4])
+        first = api_contribution(records[0], 801)
+        third = api_contribution(records[2], 803)
+        state = {records[0].source_id: TOOL.state_entry(records[0], 801, "CONFIRMED")}
+        plans = TOOL.reconcile_owner(records, [first, third], state)
+        self.assertEqual(plans[records[0].source_id], ("SKIP_CONFIRMED", None))
+        self.assertEqual(plans[records[1].source_id], ("CREATE", None))
+        self.assertEqual(plans[records[2].source_id][0], "RECONCILE_EXISTING")
+        self.assertEqual(plans[records[3].source_id], ("CREATE", None))
+        with self.assertRaisesRegex(TOOL.ImporterError, "Duplicate matching"):
+            TOOL.reconcile_owner(records, [first, dict(first)], state)
+        unsafe = api_contribution(records[1], 802)
+        unsafe["studentVisibilityConsent"] = True
+        with self.assertRaisesRegex(TOOL.ImporterError, "not an unambiguous draft"):
+            TOOL.reconcile_owner(records, [first, unsafe], state)
+
+    def test_owner_snapshots_authenticate_once_per_identity(self):
+        _, _, dataset = validated_fixture()
+        credentials = {record.email.casefold(): "P" * 43 for record in dataset.records}
+        with mock.patch.object(TOOL, "login_owner", return_value="header.payload.signature") as login, \
+                mock.patch.object(TOOL, "list_owner_contributions", return_value=[]) as listing:
+            tokens, snapshots = TOOL._load_all_owner_snapshots(dataset, credentials, lambda *_: None)
+        self.assertEqual(len(tokens), 50)
+        self.assertEqual(len(snapshots), 50)
+        self.assertEqual(login.call_count, 50)
+        self.assertEqual(listing.call_count, 50)
+
     def test_resume_reconciles_all_owner_records_before_any_post(self):
         _, _, dataset = validated_fixture()
         state = TOOL.empty_state(dataset)
         snapshots = {}
         tokens = {}
-        for index, record in enumerate(dataset.records, 1):
-            state["records"].append(TOOL.state_entry(record, 1000 + index, "CONFIRMED"))
-            snapshots[record.source_id] = [api_contribution(record, 1000 + index)]
-            tokens[record.source_id] = f"header.payload.signature-{index}"
+        records_by_owner = {}
+        for record in dataset.records:
+            records_by_owner.setdefault(record.alumni_id, []).append(record)
+        next_id = 1000
+        for owner_id, records in records_by_owner.items():
+            snapshots[owner_id] = []
+            tokens[owner_id] = f"header.payload.signature-{len(tokens) + 1}"
+            for record in records:
+                next_id += 1
+                state["records"].append(TOOL.state_entry(record, next_id, "CONFIRMED"))
+                snapshots[owner_id].append(api_contribution(record, next_id))
         TOOL.validate_state_document(state, dataset)
         credentials = {record.email.casefold(): "P" * 43 for record in dataset.records}
         with mock.patch.object(TOOL, "_load_account_tool", return_value=ACCOUNT_TOOL), \
@@ -1100,7 +1162,7 @@ class ReconciliationTests(unittest.TestCase):
                 credentials_path=Path("C:/repo/local_test_data/dataset_v2_import_private/dataset_v2_test_credentials.json"),
                 preflight_fn=TOOL._preflight_accounts,
             )
-        self.assertEqual(result["skipped"], 50)
+        self.assertEqual(result["skipped"], 200)
         self.assertEqual(result["created"], 0)
         request.assert_not_called()
 
@@ -1122,8 +1184,8 @@ class FailureHandlingTests(unittest.TestCase):
                 mock.patch.object(TOOL, "verify_import_secrets"), \
                 mock.patch.object(TOOL, "load_credentials", return_value={r.email.casefold(): "P" * 43 for r in self.dataset.records}), \
                 mock.patch.object(TOOL, "_load_all_owner_snapshots", return_value=(
-                    {r.source_id: "header.payload.signature" for r in self.dataset.records},
-                    {r.source_id: [] for r in self.dataset.records})), \
+                    {r.alumni_id: "header.payload.signature" for r in self.dataset.records},
+                    {r.alumni_id: [] for r in self.dataset.records})), \
                 mock.patch.object(TOOL, "_preflight_accounts"), \
                 mock.patch.object(TOOL, "list_owner_contributions", side_effect=[[], []]), \
                 mock.patch.object(TOOL, "import_execution_lock", side_effect=lambda *_: contextlib.nullcontext()), \

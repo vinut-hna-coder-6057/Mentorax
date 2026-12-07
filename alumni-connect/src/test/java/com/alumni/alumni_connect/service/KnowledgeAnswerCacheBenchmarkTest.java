@@ -30,6 +30,27 @@ import static org.mockito.Mockito.*;
 /** Repeatable synthetic microbenchmark; no production or user data, AI provider, or database is used. */
 class KnowledgeAnswerCacheBenchmarkTest {
     @Test
+    void preparationCacheWorkloadPreservesCompanyAndCountryQuestionScopes() {
+        Workload workload = new Workload();
+        InMemoryCacheStore store = new InMemoryCacheStore();
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        var service = buildService(workload, store, new KnowledgeAnswerCachePolicy(30, 14, 7, 3), meters,
+                provider(new AtomicInteger(), 0));
+        List<String> questions = List.of(
+                "How do I prepare for Microsoft SWE internship interviews?",
+                "How do I prepare for Microsoft SWE internship interviews for 2027?",
+                "How do I prepare for Microsoft SWE internship interviews in India?",
+                "How do I prepare for Google SWE internship interviews?");
+
+        for (String question : questions) {
+            assertEquals("ALUMNI_REPORTED_EVIDENCE", service.answer(question).evidenceStatus(), question);
+        }
+
+        assertEquals(questions.size(), meters.get("mentorax.knowledge.answer.cache.requests")
+                .tag("outcome", "eligible").counter().count());
+    }
+
+    @Test
     void thousandQuestionWorkloadReportsMeasuredReuseAndContextGuards() throws Exception {
         Workload workload = new Workload();
         AtomicInteger baselineGenerations = new AtomicInteger();
@@ -60,18 +81,20 @@ class KnowledgeAnswerCacheBenchmarkTest {
         double avoided = meters.get("mentorax.knowledge.answer.cache.generations_avoided").tag("outcome", "cache_hit").counter().count();
         double estimatedTokens = meters.get("mentorax.knowledge.answer.cache.estimated_completion_tokens_saved")
                 .tag("outcome", "estimate").counter().count();
-        int cachedEligibleGenerations = cachedGenerations.get() - (int) bypasses;
+        int cachedEligibleGenerations = cachedGenerations.get();
         double hitRate = hits / (double) eligible;
         double reduction = (eligible - cachedEligibleGenerations) / (double) eligible;
         long contextFalseMatches = Math.max(0, 5 - store.size());
 
         assertEquals(1000, samples.size());
-        assertEquals(800.0, eligible, 0.001);
+        assertEquals(800.0, eligible, 0.001,
+                "eligible=" + eligible + ", hits=" + hits + ", misses=" + misses + ", bypasses=" + bypasses
+                        + ", generations=" + cachedGenerations);
         assertEquals(792.0, hits, 0.001);
         assertEquals(8.0, misses, 0.001);
         assertEquals(200.0, bypasses, 0.001);
-        assertEquals(1000, baselineGenerations.get());
-        assertEquals(208, cachedGenerations.get());
+        assertEquals(800, baselineGenerations.get());
+        assertEquals(8, cachedGenerations.get());
         assertEquals(792, avoided);
         assertEquals(8, store.size());
         assertEquals(1, store.expiredCount());

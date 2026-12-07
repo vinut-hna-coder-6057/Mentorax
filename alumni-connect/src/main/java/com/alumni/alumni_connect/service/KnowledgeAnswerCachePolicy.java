@@ -18,10 +18,10 @@ import java.util.regex.Pattern;
 /** Conservative Phase 1 policy for stateless, reusable Knowledge Companion answers. */
 @Component
 public class KnowledgeAnswerCachePolicy {
-    public static final int CACHE_SCHEMA_VERSION = 1;
+    public static final int CACHE_SCHEMA_VERSION = 2;
     public static final String PROMPT_VERSION = "grounded-answer-v1";
-    public static final String RETRIEVAL_VERSION = "knowledge-retrieval-v2";
-    public static final String ANSWER_FORMAT_VERSION = "extractive-citations-v1";
+    public static final String RETRIEVAL_VERSION = "knowledge-retrieval-v3";
+    public static final String ANSWER_FORMAT_VERSION = "extractive-citations-v2";
     private static final Pattern TOKEN = Pattern.compile("[\\p{L}\\p{N}+#.]+");
     private static final Pattern EMAIL = Pattern.compile("(?i)\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b");
     private static final Pattern PHONE = Pattern.compile("(?<!\\d)(?:\\+?\\d[ .()-]?){9,15}(?!\\d)");

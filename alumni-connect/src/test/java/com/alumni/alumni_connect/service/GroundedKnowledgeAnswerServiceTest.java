@@ -51,7 +51,7 @@ class GroundedKnowledgeAnswerServiceTest {
     @Test
     void providerFailureFallsBackWithoutReturningRawFailureDetails() {
         when(ollama.generate(anyString(), anyList(), anyBoolean())).thenThrow(new IllegalStateException("private response details"));
-        when(deterministic.generate(anyString(), anyList(), anyBoolean())).thenReturn("Alumni report: built a Java API [8:3].");
+        when(deterministic.generate(anyString(), anyList(), anyBoolean())).thenReturn("Built a Java API. [8:3]");
         when(contributions.recheckAiEligible(anyList())).thenReturn(List.of(eligible));
 
         var response = service.answer("What project?");
@@ -78,7 +78,7 @@ class GroundedKnowledgeAnswerServiceTest {
     void explicitOpenAiSelectionIsReportedOnlyWhenConfigured() {
         when(openai.id()).thenReturn("openai");
         when(openai.isConfigured()).thenReturn(false);
-        when(deterministic.generate(anyString(), anyList(), anyBoolean())).thenReturn("safe fallback [8:3]");
+        when(deterministic.generate(anyString(), anyList(), anyBoolean())).thenReturn("Built a Java API. [8:3]");
         when(contributions.recheckAiEligible(anyList())).thenReturn(List.of(eligible));
         service = new GroundedKnowledgeAnswerService(retrieval, mentors, contributions,
                 List.of(openai, deterministic));
@@ -87,7 +87,7 @@ class GroundedKnowledgeAnswerServiceTest {
         var response = service.answer("What project?");
 
         assertEquals("DETERMINISTIC_PROVIDER_MISCONFIGURED", response.answerMode());
-        assertEquals("safe fallback [8:3]", response.answer());
+        assertEquals("Built a Java API. [8:3]", response.answer());
         verify(openai, never()).generate(anyString(), anyList(), anyBoolean());
     }
 
@@ -127,8 +127,6 @@ class GroundedKnowledgeAnswerServiceTest {
 
     @Test
     void generalQuestionUsesExplicitlyLabeledGuidanceWithoutAlumniSources() {
-        when(retrieval.retrieve(anyString(), isNull(), eq(0), eq(5)))
-                .thenReturn(new KnowledgeRetrievalResponse("What is an API?", 0, 5, false, List.of()));
         when(ollama.supportsGeneralGuidance()).thenReturn(true);
         when(ollama.generateGeneralGuidance("What is an API?")).thenReturn("An API defines how software components communicate.");
 
@@ -140,6 +138,7 @@ class GroundedKnowledgeAnswerServiceTest {
         assertTrue(response.sources().isEmpty());
         assertTrue(response.mentors().isEmpty());
         verify(mentors).discover("What is an API?");
+        verifyNoInteractions(retrieval);
     }
 
     @Test
@@ -156,14 +155,12 @@ class GroundedKnowledgeAnswerServiceTest {
 
     @Test
     void generalNoEvidenceDoesNotSuggestIrrelevantAlumniWhenModelUnavailable() {
-        when(retrieval.retrieve(anyString(), isNull(), eq(0), eq(5)))
-                .thenReturn(new KnowledgeRetrievalResponse("What is an API?", 0, 5, false, List.of()));
-
         var response = service.answer("What is an API?");
 
         assertEquals("INSUFFICIENT_EVIDENCE", response.evidenceStatus());
         assertTrue(response.mentors().isEmpty());
         verify(mentors).discover("What is an API?");
+        verifyNoInteractions(retrieval);
     }
 
     @Test

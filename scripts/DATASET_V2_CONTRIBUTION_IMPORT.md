@@ -1,21 +1,73 @@
 # Dataset V2 local contribution importer
 
-`import_dataset_v2_contributions.py` is an offline dry-run by default. It reads
-`contributions.json` and `accounts_test_only.json` from the current user's
-Downloads folder, validates both pinned fingerprints, and reports the 50 source
-records without contacting the backend. It does not read the importer
-credentials or either preflight token in dry-run mode, and it does not create
-the private directory or import state.
+`import_dataset_v2_contributions.py` is an offline dry-run by default. Dataset
+V2 version 2.0.0 contains exactly 200 contribution records: four for each of
+the 50 pinned existing synthetic alumni identities. The default source is
+`contributions_v2_candidate.json` in the current user's Downloads folder, with
+the identity source `accounts_test_only.json`. The importer checks both pinned
+fingerprints and reports counts without contacting the backend. Dry-run does
+not read importer credentials or preflight tokens and does not create private
+storage or import state.
 
 ```powershell
-python .\scripts\import_dataset_v2_contributions.py --dry-run
+& 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' `
+  .\scripts\import_dataset_v2_contributions.py --dry-run `
+  --dataset 'C:\Users\vinut\Downloads\contributions_v2_candidate.json'
 ```
+
+## Offline generation and quality validation
+
+The original Dataset V2 generator source was not present. `generate_dataset_v2.py`
+is the new deterministic, auditable generator. It uses the existing
+password-skipping account identity parser and unchanged account fingerprint;
+it never reads account password values. It writes only the fixed candidate path
+and refuses to overwrite an existing file:
+
+```powershell
+& 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' .\scripts\generate_dataset_v2.py
+& 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' .\scripts\validate_dataset_v2_candidate.py
+```
+
+`dataset_v2_product_company_allowlist.json` curates product-focused technology
+companies, software engineering internship/full-time roles, and official
+documentation resources. URL validation is offline: the validator requires
+exact curated HTTPS URLs and matching hosts; it does not make requests or claim
+that a URL is currently reachable. Each existing account identity is preserved.
+The four contribution personas have one consistent company and SWE role per
+owner, but are explicitly fictional and do not alter or describe the associated
+account's existing profile or verified employment history.
+
+Every source row is marked synthetic, draft-only, and no-consent. The importer
+does not pass source lifecycle or consent metadata to the API; it verifies each
+created row is an unpublished `DRAFT` with both consent flags false. The
+fictional notice is also embedded in each contribution narrative so it remains
+visible if a draft is reviewed later.
+
+## Separate RAG evaluation set
+
+The 88-case evaluation set is stored only at
+`scripts/evaluation/rag_evaluation_v2.jsonl`, outside application resources and
+the contribution import file. Generate it after validating the candidate:
+
+```powershell
+& 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' .\scripts\generate_dataset_v2_evaluation.py
+```
+
+It contains 72 answerable cases and 16 abstention cases, split into 40 `dev`
+and 48 `test` cases. Evidence IDs are checked against the candidate; abstention
+cases have no evidence and follow-up links are validated. Keep this file out of
+Spring application resources, all contribution-import inputs, and any runtime
+retrieval corpus. Use `dev` only for iteration, keep `test` frozen for final
+evaluation, and do not train on either split. No train split is created because
+this file is an evaluation set, not training data.
 
 ## Read-only Dataset V2 contribution reconciliation
 
-`reconcile_dataset_v2_contributions.py` checks the pinned 50-record contribution
-source against each registered Dataset V2 alumni owner's existing contributions through the
-local backend API. It validates the source fingerprints and mapping first,
+`reconcile_dataset_v2_contributions.py` checks the pinned 200-record
+contribution source, grouped as four records for each of 50 existing owners,
+against each registered Dataset V2 alumni owner's existing contributions
+through the local backend API. It resolves each of the 50 account identities
+once and validates source fingerprints and mappings first,
 accepts only `http://127.0.0.1:18080`, verifies the connected peer, uses a
 15-second timeout, makes no retries, and issues only these GET requests:
 
@@ -35,8 +87,10 @@ owner sets are rejected; a caller-supplied batch label is not authorization. If
 accounts predate the registry, rerun guarded provisioning to associate existing
 compliant accounts; they are skipped and passwords are not reset.
 
-The only approved source directory is `C:\Users\vinut\Downloads`, and the
-filenames must be exactly `contributions.json` and `accounts_test_only.json`.
+The only approved source directory is `C:\Users\vinut\Downloads`. The
+contribution filename must be exactly `contributions_v2_candidate.json` (or
+the legacy `contributions.json` name when it has the current pinned fingerprint);
+the account filename remains exactly `accounts_test_only.json`.
 Both paths must be absolute regular files directly in that directory. The
 utility rejects symlinks, Windows reparse points, hard links, paths under
 `local_test_data`, relative or ambiguous paths, and any other directory. It
@@ -49,13 +103,14 @@ backend, run the dedicated validation-only mode from the repository root:
 ```powershell
 & 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' `
   .\scripts\reconcile_dataset_v2_contributions.py `
-  --dataset 'C:\Users\vinut\Downloads\contributions.json' `
+  --dataset 'C:\Users\vinut\Downloads\contributions_v2_candidate.json' `
   --accounts-dataset 'C:\Users\vinut\Downloads\accounts_test_only.json' `
   --validate-only
 ```
 
-This mode uses the same secure path checks, pinned fingerprints, and 50-owner
-mapping validation as reconciliation. It exits immediately with a sanitized
+This mode uses the same secure path checks, pinned fingerprints, 200-to-50
+four-per-owner mapping validation, and password-skipping account parser as
+reconciliation. It exits immediately with a sanitized
 count and fingerprint-status summary. Its output confirms zero JWT prompts,
 HTTP requests, database writes, and import operations. It does not validate or
 use `--api-url`. A failed validation returns a nonzero exit code without
@@ -87,7 +142,7 @@ as part of implementation or tests:
 ```powershell
 & 'C:\Users\vinut\AppData\Local\Python\bin\python.exe' `
   .\scripts\reconcile_dataset_v2_contributions.py `
-  --dataset 'C:\Users\vinut\Downloads\contributions.json' `
+  --dataset 'C:\Users\vinut\Downloads\contributions_v2_candidate.json' `
   --accounts-dataset 'C:\Users\vinut\Downloads\accounts_test_only.json'
 ```
 

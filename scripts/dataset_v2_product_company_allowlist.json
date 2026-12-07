@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "companies": [
+    {"name": "Amazon", "sector": "global_technology"},
+    {"name": "Google", "sector": "global_technology"},
+    {"name": "Microsoft", "sector": "global_technology"},
+    {"name": "Apple", "sector": "global_technology"},
+    {"name": "Meta", "sector": "global_technology"},
+    {"name": "Atlassian", "sector": "saas"},
+    {"name": "Shopify", "sector": "saas_ecommerce"},
+    {"name": "Salesforce", "sector": "saas"},
+    {"name": "ServiceNow", "sector": "saas"},
+    {"name": "Workday", "sector": "saas"},
+    {"name": "Zoom", "sector": "saas"},
+    {"name": "Freshworks", "sector": "saas"},
+    {"name": "Zoho", "sector": "saas"},
+    {"name": "Canva", "sector": "developer_productivity"},
+    {"name": "Figma", "sector": "developer_productivity"},
+    {"name": "Notion", "sector": "developer_productivity"},
+    {"name": "Stripe", "sector": "fintech"},
+    {"name": "PayPal", "sector": "fintech"},
+    {"name": "Intuit", "sector": "fintech"},
+    {"name": "Razorpay", "sector": "fintech"},
+    {"name": "Wise", "sector": "fintech"},
+    {"name": "PhonePe", "sector": "fintech"},
+    {"name": "Plaid", "sector": "fintech"},
+    {"name": "Flipkart", "sector": "ecommerce"},
+    {"name": "Etsy", "sector": "ecommerce"},
+    {"name": "Swiggy", "sector": "ecommerce"},
+    {"name": "Airbnb", "sector": "ecommerce_marketplace"},
+    {"name": "Uber", "sector": "ecommerce_marketplace"},
+    {"name": "Snowflake", "sector": "data_platform"},
+    {"name": "Databricks", "sector": "data_platform"},
+    {"name": "Confluent", "sector": "data_platform"},
+    {"name": "MongoDB", "sector": "data_platform"},
+    {"name": "Elastic", "sector": "data_platform"},
+    {"name": "Cloudflare", "sector": "cloud_infrastructure"},
+    {"name": "Fastly", "sector": "cloud_infrastructure"},
+    {"name": "GitHub", "sector": "developer_tools"},
+    {"name": "GitLab", "sector": "developer_tools"},
+    {"name": "Docker", "sector": "developer_tools"},
+    {"name": "Vercel", "sector": "developer_tools"},
+    {"name": "JetBrains", "sector": "developer_tools"},
+    {"name": "Snyk", "sector": "cybersecurity"},
+    {"name": "CrowdStrike", "sector": "cybersecurity"},
+    {"name": "Palo Alto Networks", "sector": "cybersecurity"},
+    {"name": "Wiz", "sector": "cybersecurity"}
+  ],
+  "roles": [
+    "Software Engineering Intern",
+    "Software Development Engineer Intern",
+    "Software Engineer",
+    "Software Development Engineer I",
+    "Backend Software Engineer",
+    "Frontend Software Engineer",
+    "Full-Stack Software Engineer",
+    "Platform Software Engineer",
+    "Mobile Software Engineer"
+  ],
+  "resources": [
+    {
+      "title": "Java 21 API documentation",
+      "url": "https://docs.oracle.com/en/java/javase/21/docs/api/",
+      "host": "docs.oracle.com",
+      "topic": "Java language and collections"
+    },
+    {
+      "title": "Spring Boot reference documentation",
+      "url": "https://docs.spring.io/spring-boot/reference/",
+      "host": "docs.spring.io",
+      "topic": "Spring Boot services"
+    },
+    {
+      "title": "PostgreSQL documentation",
+      "url": "https://www.postgresql.org/docs/",
+      "host": "www.postgresql.org",
+      "topic": "relational data and query plans"
+    },
+    {
+      "title": "Apache Kafka documentation",
+      "url": "https://kafka.apache.org/documentation/",
+      "host": "kafka.apache.org",
+      "topic": "event streaming and delivery"
+    },
+    {
+      "title": "Kubernetes concepts",
+      "url": "https://kubernetes.io/docs/concepts/",
+      "host": "kubernetes.io",
+      "topic": "container orchestration"
+    },
+    {
+      "title": "Docker documentation",
+      "url": "https://docs.docker.com/",
+      "host": "docs.docker.com",
+      "topic": "containers and local development"
+    },
+    {
+      "title": "Git reference",
+      "url": "https://git-scm.com/docs",
+      "host": "git-scm.com",
+      "topic": "version control"
+    },
+    {
+      "title": "GitHub Actions documentation",
+      "url": "https://docs.github.com/en/actions",
+      "host": "docs.github.com",
+      "topic": "continuous integration"
+    },
+    {
+      "title": "MDN HTTP documentation",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP",
+      "host": "developer.mozilla.org",
+      "topic": "HTTP APIs"
+    },
+    {
+      "title": "Python heap queue documentation",
+      "url": "https://docs.python.org/3/library/heapq.html",
+      "host": "docs.python.org",
+      "topic": "priority queues and algorithms"
+    },
+    {
+      "title": "Redis documentation",
+      "url": "https://redis.io/docs/latest/",
+      "host": "redis.io",
+      "topic": "caching and data structures"
+    },
+    {
+      "title": "OWASP Top 10",
+      "url": "https://owasp.org/www-project-top-ten/",
+      "host": "owasp.org",
+      "topic": "application security"
+    },
+    {
+      "title": "AWS Well-Architected Framework",
+      "url": "https://docs.aws.amazon.com/wellarchitected/latest/framework/welcome.html",
+      "host": "docs.aws.amazon.com",
+      "topic": "cloud architecture trade-offs"
+    },
+    {
+      "title": "Google Cloud architecture framework",
+      "url": "https://cloud.google.com/architecture/framework",
+      "host": "cloud.google.com",
+      "topic": "reliability and operations"
+    },
+    {
+      "title": "Microsoft Azure architecture center",
+      "url": "https://learn.microsoft.com/en-us/azure/architecture/",
+      "host": "learn.microsoft.com",
+      "topic": "cloud design patterns"
+    }
+  ]
+}

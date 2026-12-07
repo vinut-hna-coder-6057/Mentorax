@@ -184,6 +184,30 @@ class MentorRankerApiTests(unittest.TestCase):
             }]}, headers={"Authorization": "Bearer wrong-token"})
             self.assertEqual(503, denied_batch.status_code)
 
+    def test_knowledge_semantic_endpoint_is_authenticated_and_request_scoped(self):
+        body = {"query": "How should I prepare for a coding assessment?", "candidates": [
+            {"id": 41, "text": "Practised programming rounds and timed coding tasks."},
+            {"id": 42, "text": "Built a gardening schedule."},
+        ]}
+        with patch("app.ensure_semantic_model_ready"), \
+                patch("app.semantic_ranker.rank_uncached", return_value=[0.83, 0.12]) as ranker:
+            response = self.client.post("/knowledge/rank", json=body)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"scores": {"41": 0.83, "42": 0.12}}, response.json())
+        ranker.assert_called_once_with(body["query"], [candidate["text"] for candidate in body["candidates"]])
+
+        denied = TestClient(app).post("/knowledge/rank", json=body)
+        self.assertEqual(503, denied.status_code)
+
+    def test_knowledge_semantic_endpoint_rejects_unbounded_or_duplicate_candidates(self):
+        too_many = {"query": "query", "candidates": [{"id": index, "text": "x"} for index in range(251)]}
+        response = self.client.post("/knowledge/rank", json=too_many)
+        self.assertEqual(422, response.status_code)
+        duplicate = {"query": "query", "candidates": [{"id": 1, "text": "one"}, {"id": 1, "text": "two"}]}
+        response = self.client.post("/knowledge/rank", json=duplicate)
+        self.assertEqual(422, response.status_code)
+
     def test_empty_ranking_token_fails_closed_for_single_and_batch_routes(self):
         with patch.dict(os.environ, {"MENTOR_RANKING_API_TOKEN": "   "}):
             body = {"goal": "Python", "candidates": [{"id": 1, "skills": ["Python"]}]}

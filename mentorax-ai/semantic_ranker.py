@@ -228,6 +228,35 @@ class SentenceEmbeddingRanker:
             scores.append(max(0.0, min(1.0, cosine)))
         return scores
 
+    def rank_uncached(self, query: str, documents: list[str]) -> list[float]:
+        """Score request-scoped documents without retaining their embeddings.
+
+        Knowledge contributions can be withdrawn or lose consent, so unlike
+        reusable public-profile ranking they must never enter the process LRU.
+        """
+        if not query.strip():
+            raise SemanticEmbeddingError("Question text is empty")
+        if len(documents) > 250 or any(len(text) > 1200 for text in documents):
+            raise SemanticEmbeddingError("Knowledge ranking input exceeds its bounded size")
+        encoded = self._encode([query.strip(), *(text.strip() for text in documents)])
+        query_vector = encoded[0]
+        query_norm = np.linalg.norm(query_vector)
+        if not np.isfinite(query_norm) or query_norm == 0:
+            raise SemanticEmbeddingError("Semantic embedding model returned an invalid question vector")
+        scores = []
+        for vector in encoded[1:]:
+            if vector.shape != query_vector.shape:
+                raise SemanticEmbeddingError("Semantic embedding dimensions do not match")
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm == 0:
+                scores.append(0.0)
+                continue
+            cosine = float(np.dot(query_vector, vector) / (query_norm * norm))
+            if not np.isfinite(cosine):
+                raise SemanticEmbeddingError("Semantic cosine similarity is not finite")
+            scores.append(max(0.0, min(1.0, cosine)))
+        return scores
+
     @property
     def cache_entries(self) -> int:
         with self._cache_lock:
