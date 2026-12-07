@@ -46,15 +46,11 @@ class Phase3KnowledgeRagEvaluationTest {
 
     @Test
     void evaluatesProductionRetrievalAndDeterministicAnswerPipelineOffline() throws Exception {
-        Path candidatePath = Path.of(System.getProperty("phase3.candidate.path",
-                Path.of(System.getProperty("user.home"), "Downloads",
-                        "contributions_v2_candidate.json").toString())).toAbsolutePath().normalize();
         Path evaluationPath = Path.of("..", "scripts", "evaluation",
                 "rag_evaluation_v2.jsonl").toAbsolutePath().normalize();
-        assertTrue(Files.isRegularFile(candidatePath), "Synthetic candidate file is required");
         assertTrue(Files.isRegularFile(evaluationPath), "Evaluation JSONL file is required");
 
-        JsonNode candidate = MAPPER.readTree(candidatePath.toFile());
+        JsonNode candidate = Phase3CandidateDataset.read(MAPPER);
         assertTrue(candidate.path("synthetic").asBoolean());
         JsonNode contributionNodes = candidate.path("contributions");
         assertEquals(200, contributionNodes.size());
